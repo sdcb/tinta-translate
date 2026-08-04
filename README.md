@@ -1,0 +1,71 @@
+# Tinta Translate
+
+Tinta Translate is a native x64 Windows application written in C11. It sends
+English or Chinese input to an OpenAI-compatible chat-completions endpoint and
+renders the streamed Markdown response with the vendored Tinta Core control.
+
+## Features
+
+- Chinese paragraphs to English and English paragraphs to Simplified Chinese.
+- Chinese or English word lookup with common meanings and five bilingual
+  English usage examples.
+- Streaming SSE responses with a Stop action.
+- Resizable history sidebar and input/output splitter.
+- Owner-data ListView backed by an indexed UTF-8 JSONL history file.
+- History search, single-item deletion, and clear-all confirmation.
+- Registry-based LLM settings with a DPAPI-protected API key.
+- System-DPI-aware Win32 UI; Per-Monitor V2 is intentionally not enabled.
+
+The application does not read .env. The local .env file is ignored by Git and
+is used only by the optional API smoke-test command shown below.
+
+## Build
+
+Open an x64 developer command prompt, or initialize the compiler explicitly:
+
+    call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+    cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+    cmake --build build --config Release --parallel
+    ctest --test-dir build -C Release --output-on-failure
+
+The standalone executable is:
+
+    build\Release\tinta_translate.exe
+
+The Release target uses the static MSVC runtime and has no non-system DLL
+dependency.
+
+## Configuration and storage
+
+On first launch, the application opens LLM Settings. The endpoint accepts
+either a service root such as https://api.example.com or a complete
+/chat/completions URL.
+
+Settings are stored under:
+
+    HKEY_CURRENT_USER\Software\Tinta\Translate
+
+The API key is encrypted for the current Windows user with DPAPI. History is
+stored as UTF-8 JSONL at:
+
+    %LOCALAPPDATA%\TintaTranslate\history.jsonl
+
+## Optional live API smoke test
+
+The smoke-test executable itself reads TT_TEST_URL, TT_TEST_MODEL, and
+TT_TEST_API_KEY. A developer may populate those process variables from the
+ignored .env file and run:
+
+    build\Release\tinta_translate_api_smoke.exe "hello"
+
+This test is not registered with CTest because it performs a billable external
+request.
+
+## Vendored code
+
+- Tinta Core revision b1138be382d3e43ddb94c400a2d3d6486d116008,
+  trimmed to the Markdown, streaming, theme, and Win32 rendering components.
+- MD4C files required by Tinta Core.
+- cJSON 1.7.19, limited to cJSON.c and cJSON.h.
+
+See THIRD_PARTY_NOTICES.md and the license files inside vendor/.

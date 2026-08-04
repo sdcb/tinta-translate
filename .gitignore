@@ -1,0 +1,9 @@
+.env
+.vs/
+build/
+build-*/
+out/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb

@@ -1,0 +1,821 @@
+#include "config.h"
+#include "history.h"
+#include "llm.h"
+#include "resource.h"
+#include "tinta_core.h"
+#include "util.h"
+
+#include <commctrl.h>
+#include <process.h>
+#include <shellapi.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <windowsx.h>
+
+#define WM_APP_OPEN_SETTINGS (WM_APP + 1)
+#define WM_APP_SEARCH_DONE   (WM_APP + 2)
+#define SEARCH_TIMER 1
+#define SPLITTER_SIZE 6
+
+typedef struct SearchResult {
+    unsigned generation;
+    size_t *indices;
+    size_t count;
+} SearchResult;
+
+typedef struct App App;
+
+typedef struct SearchArgs {
+    App *app;
+    unsigned generation;
+    wchar_t *query;
+} SearchArgs;
+
+struct App {
+    HWND window;
+    HWND search;
+    HWND history_list;
+    HWND delete_button;
+    HWND clear_button;
+    HWND input;
+    HWND translate_button;
+    HWND settings_button;
+    HWND output;
+    HWND status;
+    HFONT font;
+    HFONT input_font;
+    int dpi;
+    int left_width;
+    int input_height;
+    int drag_mode;
+    AppConfig config;
+    HistoryStore history;
+    LlmClient llm;
+    wchar_t *current_source;
+    size_t *visible_indices;
+    size_t visible_count;
+    bool filter_active;
+    HANDLE search_thread;
+    HANDLE search_cancel;
+    unsigned search_generation;
+};
+
+static int scale_value(const App *app, int value) {
+    return MulDiv(value, app->dpi, 96);
+}
+
+static void set_status(App *app, const wchar_t *text) {
+    SendMessageW(app->status, SB_SETTEXTW, 0, (LPARAM)(text ? text : L""));
+}
+
+static size_t visible_count(const App *app) {
+    return app->filter_active ? app->visible_count : app->history.count;
+}
+
+static size_t history_index_for_row(const App *app, int row) {
+    size_t count = visible_count(app);
+    size_t position;
+    if (row < 0 || (size_t)row >= count) return SIZE_MAX;
+    position = count - 1 - (size_t)row;
+    return app->filter_active ? app->visible_indices[position] : position;
+}
+
+static void refresh_history_list(App *app) {
+    ListView_SetItemCountEx(app->history_list, (int)visible_count(app),
+                            LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+    InvalidateRect(app->history_list, NULL, TRUE);
+}
+
+static void cancel_search(App *app) {
+    if (app->search_cancel) SetEvent(app->search_cancel);
+    if (app->search_thread) {
+        WaitForSingleObject(app->search_thread, INFINITE);
+        CloseHandle(app->search_thread);
+        app->search_thread = NULL;
+    }
+    if (app->search_cancel) {
+        CloseHandle(app->search_cancel);
+        app->search_cancel = NULL;
+    }
+}
+
+static unsigned __stdcall search_worker(void *parameter) {
+    SearchArgs *args = (SearchArgs *)parameter;
+    SearchResult *result = (SearchResult *)calloc(1, sizeof(*result));
+    if (result) {
+        result->generation = args->generation;
+        if (history_search(&args->app->history, args->query,
+                           &result->indices, &result->count,
+                           args->app->search_cancel)) {
+            if (!PostMessageW(args->app->window, WM_APP_SEARCH_DONE, 0,
+                              (LPARAM)result)) {
+                free(result->indices);
+                free(result);
+            }
+        } else {
+            free(result);
+        }
+    }
+    free(args->query);
+    free(args);
+    return 0;
+}
+
+static void begin_search(App *app) {
+    wchar_t *query = tt_get_window_text(app->search);
+    SearchArgs *args;
+    uintptr_t thread;
+    if (!query) return;
+    tt_trim_wide_in_place(query);
+    cancel_search(app);
+    ++app->search_generation;
+    if (!query[0]) {
+        free(app->visible_indices);
+        app->visible_indices = NULL;
+        app->visible_count = 0;
+        app->filter_active = false;
+        free(query);
+        refresh_history_list(app);
+        set_status(app, L"Ready");
+        return;
+    }
+    args = (SearchArgs *)calloc(1, sizeof(*args));
+    app->search_cancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!args || !app->search_cancel) {
+        free(args);
+        free(query);
+        if (app->search_cancel) CloseHandle(app->search_cancel);
+        app->search_cancel = NULL;
+        return;
+    }
+    args->app = app;
+    args->generation = app->search_generation;
+    args->query = query;
+    set_status(app, L"Searching history...");
+    thread = _beginthreadex(NULL, 0, search_worker, args, 0, NULL);
+    if (!thread) {
+        free(args->query);
+        free(args);
+        CloseHandle(app->search_cancel);
+        app->search_cancel = NULL;
+        set_status(app, L"Could not start history search.");
+        return;
+    }
+    app->search_thread = (HANDLE)thread;
+}
+
+static void layout_controls(App *app) {
+    RECT client;
+    int width;
+    int height;
+    int margin = scale_value(app, 8);
+    int gap = scale_value(app, 6);
+    int status_height;
+    int row_height = scale_value(app, 26);
+    int button_width = scale_value(app, 82);
+    int splitter = scale_value(app, SPLITTER_SIZE);
+    int left;
+    int right_x;
+    int right_width;
+    int work_height;
+    int input_top;
+    int output_top;
+    GetClientRect(app->window, &client);
+    width = client.right;
+    height = client.bottom;
+    SendMessageW(app->status, WM_SIZE, 0, 0);
+    {
+        RECT status_rect;
+        GetWindowRect(app->status, &status_rect);
+        status_height = status_rect.bottom - status_rect.top;
+    }
+    work_height = height - status_height;
+    left = app->left_width;
+    if (left < scale_value(app, 190)) left = scale_value(app, 190);
+    if (left > width - scale_value(app, 390)) left = width - scale_value(app, 390);
+    if (left < scale_value(app, 120)) left = scale_value(app, 120);
+    app->left_width = left;
+    right_x = left + splitter;
+    right_width = width - right_x;
+
+    MoveWindow(app->search, margin, margin,
+               left - margin * 2, row_height, TRUE);
+    MoveWindow(app->delete_button, margin,
+               work_height - margin - row_height,
+               (left - margin * 3) / 2, row_height, TRUE);
+    MoveWindow(app->clear_button,
+               margin * 2 + (left - margin * 3) / 2,
+               work_height - margin - row_height,
+               (left - margin * 3) / 2, row_height, TRUE);
+    MoveWindow(app->history_list, margin, margin + row_height + gap,
+               left - margin * 2,
+               work_height - margin * 3 - row_height * 2 - gap, TRUE);
+
+    MoveWindow(app->settings_button,
+               width - margin - button_width, margin,
+               button_width, row_height, TRUE);
+    MoveWindow(app->translate_button,
+               width - margin * 2 - button_width * 2, margin,
+               button_width, row_height, TRUE);
+
+    input_top = margin + row_height + gap;
+    if (app->input_height < scale_value(app, 100))
+        app->input_height = scale_value(app, 100);
+    if (app->input_height > work_height - input_top - scale_value(app, 120))
+        app->input_height = work_height - input_top - scale_value(app, 120);
+    if (app->input_height < scale_value(app, 60))
+        app->input_height = scale_value(app, 60);
+    MoveWindow(app->input, right_x + margin, input_top,
+               right_width - margin * 2, app->input_height, TRUE);
+    output_top = input_top + app->input_height + splitter;
+    MoveWindow(app->output, right_x + margin, output_top,
+               right_width - margin * 2,
+               work_height - output_top - margin, TRUE);
+}
+
+static void set_running_ui(App *app, bool running) {
+    SetWindowTextW(app->translate_button, running ? L"S&top" : L"&Translate");
+    EnableWindow(app->settings_button, !running);
+    EnableWindow(app->history_list, !running);
+    EnableWindow(app->delete_button, !running);
+    EnableWindow(app->clear_button, !running);
+    EnableWindow(app->search, !running);
+}
+
+static void show_settings(App *app) {
+    if (llm_is_running(&app->llm)) return;
+    config_show_dialog(app->window, &app->config);
+}
+
+static void begin_translation(App *app) {
+    wchar_t *source;
+    wchar_t *check;
+    TintaStreamBegin begin;
+    if (llm_is_running(&app->llm)) {
+        set_status(app, L"Stopping...");
+        llm_cancel(&app->llm);
+        return;
+    }
+    if (!config_is_complete(&app->config)) {
+        show_settings(app);
+        if (!config_is_complete(&app->config)) return;
+    }
+    source = tt_get_window_text(app->input);
+    if (!source) return;
+    check = tt_wcsdup(source);
+    if (!check) {
+        free(source);
+        return;
+    }
+    tt_trim_wide_in_place(check);
+    if (!check[0]) {
+        free(check);
+        free(source);
+        MessageBoxW(app->window, L"Enter text to translate.",
+                    L"Tinta Translate", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    free(check);
+    cancel_search(app);
+    free(app->current_source);
+    app->current_source = source;
+    SetWindowTextW(app->output, L"");
+    memset(&begin, 0, sizeof(begin));
+    begin.cb_size = sizeof(begin);
+    begin.format = TINTA_FORMAT_MARKDOWN;
+    begin.refresh_interval_ms = 30;
+    if (!SendMessageW(app->output, TMM_STREAM_BEGIN, 0, (LPARAM)&begin) ||
+        !llm_start(&app->llm, app->window, &app->config, source)) {
+        SendMessageW(app->output, TMM_STREAM_CANCEL, 0, 0);
+        set_status(app, L"Could not start translation.");
+        return;
+    }
+    set_running_ui(app, true);
+    set_status(app, L"Translating...");
+}
+
+static void restore_history(App *app, size_t index) {
+    HistoryRecord record;
+    if (!history_load_record(&app->history, index, &record)) {
+        set_status(app, L"Could not load the selected history item.");
+        return;
+    }
+    SetWindowTextW(app->input, record.source);
+    SetWindowTextW(app->output, record.result);
+    set_status(app, record.created ? record.created : L"History item loaded");
+    history_record_free(&record);
+}
+
+static int selected_history_row(const App *app) {
+    return ListView_GetNextItem(app->history_list, -1, LVNI_SELECTED);
+}
+
+static void delete_selected(App *app) {
+    int row = selected_history_row(app);
+    size_t index = history_index_for_row(app, row);
+    if (index == SIZE_MAX) return;
+    cancel_search(app);
+    if (!history_delete(&app->history, index)) {
+        MessageBoxW(app->window, L"Could not delete the history item.",
+                    L"Tinta Translate", MB_OK | MB_ICONERROR);
+        return;
+    }
+    begin_search(app);
+    set_status(app, L"History item deleted.");
+}
+
+static void clear_history(App *app) {
+    if (app->history.count == 0) return;
+    if (MessageBoxW(app->window,
+        L"Delete all translation history? This cannot be undone.",
+        L"Tinta Translate", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    cancel_search(app);
+    if (!history_clear(&app->history)) {
+        MessageBoxW(app->window, L"Could not clear history.",
+                    L"Tinta Translate", MB_OK | MB_ICONERROR);
+        return;
+    }
+    free(app->visible_indices);
+    app->visible_indices = NULL;
+    app->visible_count = 0;
+    app->filter_active = false;
+    SetWindowTextW(app->search, L"");
+    refresh_history_list(app);
+    set_status(app, L"History cleared.");
+}
+
+static void show_history_menu(App *app) {
+    HMENU menu = CreatePopupMenu();
+    POINT point;
+    int command;
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING |
+        (selected_history_row(app) >= 0 ? 0 : MF_GRAYED), IDC_DELETE,
+        L"Delete selected");
+    AppendMenuW(menu, MF_STRING |
+        (app->history.count ? 0 : MF_GRAYED), IDC_CLEAR, L"Clear all");
+    GetCursorPos(&point);
+    command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                             point.x, point.y, 0, app->window, NULL);
+    DestroyMenu(menu);
+    if (command) SendMessageW(app->window, WM_COMMAND,
+                              MAKEWPARAM(command, BN_CLICKED), 0);
+}
+
+static LRESULT CALLBACK input_subclass(HWND window, UINT message,
+                                       WPARAM wparam, LPARAM lparam,
+                                       UINT_PTR id, DWORD_PTR data) {
+    App *app = (App *)data;
+    (void)id;
+    if (message == WM_KEYDOWN && wparam == VK_RETURN &&
+        (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+        SendMessageW(app->window, WM_COMMAND,
+                     MAKEWPARAM(IDC_TRANSLATE, BN_CLICKED),
+                     (LPARAM)app->translate_button);
+        return 0;
+    }
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(window, input_subclass, 1);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
+static bool create_controls(App *app) {
+    DWORD list_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT |
+                       LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    app->search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_SEARCH, NULL, NULL);
+    app->history_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        list_style, 0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_LIST, NULL, NULL);
+    app->delete_button = CreateWindowW(L"BUTTON", L"Delete",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
+        app->window, (HMENU)IDC_DELETE, NULL, NULL);
+    app->clear_button = CreateWindowW(L"BUTTON", L"Clear All",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
+        app->window, (HMENU)IDC_CLEAR, NULL, NULL);
+    app->input = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL |
+        ES_WANTRETURN | WS_VSCROLL, 0, 0, 1, 1,
+        app->window, (HMENU)IDC_INPUT, NULL, NULL);
+    app->translate_button = CreateWindowW(L"BUTTON", L"&Translate",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        0, 0, 1, 1, app->window, (HMENU)IDC_TRANSLATE, NULL, NULL);
+    app->settings_button = CreateWindowW(L"BUTTON", L"&Settings",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
+        app->window, (HMENU)IDC_SETTINGS, NULL, NULL);
+    app->output = CreateWindowExW(WS_EX_CLIENTEDGE,
+        TINTA_MARKDOWN_VIEW_CLASSW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
+        app->window, (HMENU)IDC_OUTPUT, NULL, NULL);
+    app->status = CreateWindowExW(0, STATUSCLASSNAMEW, L"Ready",
+        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+        0, 0, 1, 1, app->window, (HMENU)IDC_STATUS, NULL, NULL);
+    if (!app->search || !app->history_list || !app->delete_button ||
+        !app->clear_button || !app->input || !app->translate_button ||
+        !app->settings_button || !app->output || !app->status) return false;
+    app->font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    {
+        LOGFONTW input_logfont;
+        if (GetObjectW(app->font, sizeof(input_logfont), &input_logfont) ==
+            sizeof(input_logfont)) {
+            int increase = MulDiv(2, app->dpi, 72);
+            if (input_logfont.lfHeight < 0)
+                input_logfont.lfHeight -= increase;
+            else
+                input_logfont.lfHeight += increase;
+            app->input_font = CreateFontIndirectW(&input_logfont);
+        }
+    }
+    {
+        HWND controls[] = {app->search, app->history_list, app->delete_button,
+            app->clear_button, app->input, app->translate_button,
+            app->settings_button, app->status};
+        size_t i;
+        for (i = 0; i < _countof(controls); ++i)
+            SendMessageW(controls[i], WM_SETFONT, (WPARAM)app->font, TRUE);
+    }
+    SendMessageW(app->search, EM_SETCUEBANNER, TRUE,
+                 (LPARAM)L"Search history...");
+    if (app->input_font) {
+        SendMessageW(app->input, WM_SETFONT, (WPARAM)app->input_font, TRUE);
+        SendMessageW(app->search, WM_SETFONT, (WPARAM)app->input_font, TRUE);
+    }
+    SetWindowSubclass(app->input, input_subclass, 1, (DWORD_PTR)app);
+    ListView_SetExtendedListViewStyle(app->history_list,
+        LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    {
+        LVCOLUMNW column;
+        memset(&column, 0, sizeof(column));
+        column.mask = LVCF_TEXT | LVCF_WIDTH;
+        column.pszText = L"Time (UTC)";
+        column.cx = scale_value(app, 126);
+        ListView_InsertColumn(app->history_list, 0, &column);
+        column.pszText = L"Direction";
+        column.cx = scale_value(app, 68);
+        ListView_InsertColumn(app->history_list, 1, &column);
+        column.pszText = L"Source";
+        column.cx = scale_value(app, 260);
+        ListView_InsertColumn(app->history_list, 2, &column);
+    }
+    {
+        TintaOptions options;
+        options.cb_size = sizeof(options);
+        options.flags = TINTA_OPTION_SELECTION |
+                        TINTA_OPTION_KEYBOARD_NAVIGATION |
+                        TINTA_OPTION_MOUSE_ZOOM |
+                        TINTA_OPTION_CODE_COPY_BUTTON;
+        SendMessageW(app->output, TMM_SETOPTIONS, 0, (LPARAM)&options);
+        SendMessageW(app->output, TMM_SETBUILTINTHEME,
+                     (WPARAM)TINTA_THEME_PAPER, 0);
+    }
+    return true;
+}
+
+static LRESULT handle_notify(App *app, NMHDR *header) {
+    if (header->hwndFrom == app->history_list) {
+        if (header->code == LVN_GETDISPINFOW) {
+            NMLVDISPINFOW *info = (NMLVDISPINFOW *)header;
+            size_t index = history_index_for_row(app, info->item.iItem);
+            if (index != SIZE_MAX && (info->item.mask & LVIF_TEXT)) {
+                const HistoryIndexEntry *entry = &app->history.entries[index];
+                const wchar_t *text = L"";
+                if (info->item.iSubItem == 0) text = entry->created;
+                else if (info->item.iSubItem == 1) text = entry->direction;
+                else if (info->item.iSubItem == 2) text = entry->preview;
+                wcsncpy_s(info->item.pszText, (size_t)info->item.cchTextMax,
+                          text, _TRUNCATE);
+            }
+            return 0;
+        }
+        if (header->code == LVN_ITEMCHANGED) {
+            NMLISTVIEW *change = (NMLISTVIEW *)header;
+            if ((change->uNewState & LVIS_SELECTED) &&
+                !(change->uOldState & LVIS_SELECTED)) {
+                size_t index = history_index_for_row(app, change->iItem);
+                if (index != SIZE_MAX) restore_history(app, index);
+            }
+            return 0;
+        }
+        if (header->code == NM_RCLICK) {
+            show_history_menu(app);
+            return 0;
+        }
+        if (header->code == LVN_KEYDOWN) {
+            NMLVKEYDOWN *key = (NMLVKEYDOWN *)header;
+            if (key->wVKey == VK_DELETE) delete_selected(app);
+            return 0;
+        }
+    }
+    if (header->hwndFrom == app->output &&
+        header->code == TMN_LINKACTIVATE) {
+        const TintaLinkNotify *link = (const TintaLinkNotify *)header;
+        ShellExecuteW(app->window, L"open", link->uri, NULL, NULL, SW_SHOWNORMAL);
+        return TRUE;
+    }
+    return 0;
+}
+
+static LRESULT CALLBACK window_proc(HWND window, UINT message,
+                                    WPARAM wparam, LPARAM lparam) {
+    App *app = (App *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    if (message == WM_NCCREATE) {
+        CREATESTRUCTW *create = (CREATESTRUCTW *)lparam;
+        app = (App *)create->lpCreateParams;
+        app->window = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)app);
+    }
+    if (!app) return DefWindowProcW(window, message, wparam, lparam);
+    switch (message) {
+        case WM_CREATE:
+            if (!create_controls(app)) return -1;
+            refresh_history_list(app);
+            if (!config_is_complete(&app->config))
+                PostMessageW(window, WM_APP_OPEN_SETTINGS, 0, 0);
+            return 0;
+        case WM_APP_OPEN_SETTINGS:
+            show_settings(app);
+            return 0;
+        case WM_SIZE:
+            if (app->status) layout_controls(app);
+            return 0;
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *info = (MINMAXINFO *)lparam;
+            info->ptMinTrackSize.x = scale_value(app, 760);
+            info->ptMinTrackSize.y = scale_value(app, 520);
+            return 0;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wparam)) {
+                case IDC_TRANSLATE:
+                    if (HIWORD(wparam) == BN_CLICKED) begin_translation(app);
+                    return 0;
+                case IDC_SETTINGS:
+                    if (HIWORD(wparam) == BN_CLICKED) show_settings(app);
+                    return 0;
+                case IDC_DELETE:
+                    if (HIWORD(wparam) == BN_CLICKED) delete_selected(app);
+                    return 0;
+                case IDC_CLEAR:
+                    if (HIWORD(wparam) == BN_CLICKED) clear_history(app);
+                    return 0;
+                case IDC_HISTORY_SEARCH:
+                    if (HIWORD(wparam) == EN_CHANGE) {
+                        KillTimer(window, SEARCH_TIMER);
+                        SetTimer(window, SEARCH_TIMER, 300, NULL);
+                    }
+                    return 0;
+            }
+            break;
+        case WM_TIMER:
+            if (wparam == SEARCH_TIMER) {
+                KillTimer(window, SEARCH_TIMER);
+                begin_search(app);
+                return 0;
+            }
+            break;
+        case WM_NOTIFY:
+            return handle_notify(app, (NMHDR *)lparam);
+        case WM_APP_SEARCH_DONE: {
+            SearchResult *result = (SearchResult *)lparam;
+            cancel_search(app);
+            if (result->generation == app->search_generation) {
+                free(app->visible_indices);
+                app->visible_indices = result->indices;
+                app->visible_count = result->count;
+                app->filter_active = true;
+                result->indices = NULL;
+                refresh_history_list(app);
+                {
+                    wchar_t status[80];
+                    _snwprintf_s(status, _countof(status), _TRUNCATE,
+                                 L"%zu history item(s) found.", result->count);
+                    set_status(app, status);
+                }
+            }
+            free(result->indices);
+            free(result);
+            return 0;
+        }
+        case WM_APP_LLM_CHUNK: {
+            LlmChunkMessage *chunk = (LlmChunkMessage *)lparam;
+            TintaStreamChunk stream;
+            memset(&stream, 0, sizeof(stream));
+            stream.cb_size = sizeof(stream);
+            stream.utf8 = chunk->utf8;
+            stream.utf8_length = chunk->length;
+            SendMessageW(app->output, TMM_STREAM_APPEND, 0, (LPARAM)&stream);
+            free(chunk->utf8);
+            free(chunk);
+            return 0;
+        }
+        case WM_APP_LLM_DONE: {
+            LlmDoneMessage *done = (LlmDoneMessage *)lparam;
+            if (done->success) {
+                wchar_t *result;
+                SendMessageW(app->output, TMM_STREAM_END, 0, 0);
+                result = done->full_utf8
+                    ? tt_wide_from_utf8(done->full_utf8) : tt_wcsdup(L"");
+                if (result && app->current_source) {
+                    const wchar_t *direction = tt_contains_han(app->current_source)
+                        ? L"ZH→EN" : L"EN→ZH";
+                    if (!history_append(&app->history, direction,
+                                        app->config.model,
+                                        app->current_source, result)) {
+                        set_status(app, L"Translated, but history could not be saved.");
+                    } else {
+                        begin_search(app);
+                        set_status(app, L"Translation complete.");
+                    }
+                }
+                free(result);
+            } else {
+                SendMessageW(app->output, TMM_STREAM_CANCEL, 0, 0);
+                if (done->cancelled) {
+                    set_status(app, L"Translation stopped.");
+                } else {
+                    set_status(app, done->error ? done->error :
+                               L"Translation failed.");
+                    MessageBoxW(app->window,
+                        done->error ? done->error : L"Translation failed.",
+                        L"Tinta Translate", MB_OK | MB_ICONERROR);
+                }
+            }
+            set_running_ui(app, false);
+            free(app->current_source);
+            app->current_source = NULL;
+            free(done->error);
+            free(done->full_utf8);
+            free(done);
+            llm_acknowledge(&app->llm);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            int x = GET_X_LPARAM(lparam);
+            int y = GET_Y_LPARAM(lparam);
+            RECT output;
+            int splitter = scale_value(app, SPLITTER_SIZE);
+            GetWindowRect(app->output, &output);
+            MapWindowPoints(NULL, window, (POINT *)&output, 2);
+            if (abs(x - app->left_width) <= splitter) app->drag_mode = 1;
+            else if (abs(y - output.top) <= splitter) app->drag_mode = 2;
+            if (app->drag_mode) {
+                SetCapture(window);
+                return 0;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE:
+            if (app->drag_mode && (wparam & MK_LBUTTON)) {
+                if (app->drag_mode == 1) app->left_width = GET_X_LPARAM(lparam);
+                else {
+                    int top = scale_value(app, 8 + 26 + 6);
+                    app->input_height = GET_Y_LPARAM(lparam) - top;
+                }
+                layout_controls(app);
+                return 0;
+            }
+            break;
+        case WM_LBUTTONUP:
+            if (app->drag_mode) {
+                app->drag_mode = 0;
+                ReleaseCapture();
+                return 0;
+            }
+            break;
+        case WM_SETCURSOR:
+            if (LOWORD(lparam) == HTCLIENT) {
+                POINT point;
+                RECT output;
+                int splitter = scale_value(app, SPLITTER_SIZE);
+                GetCursorPos(&point);
+                ScreenToClient(window, &point);
+                GetWindowRect(app->output, &output);
+                MapWindowPoints(NULL, window, (POINT *)&output, 2);
+                if (abs(point.x - app->left_width) <= splitter) {
+                    SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+                    return TRUE;
+                }
+                if (abs(point.y - output.top) <= splitter) {
+                    SetCursor(LoadCursorW(NULL, IDC_SIZENS));
+                    return TRUE;
+                }
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY: {
+            WINDOWPLACEMENT placement;
+            placement.length = sizeof(placement);
+            if (GetWindowPlacement(window, &placement))
+                config_save_window_state(&placement, app->left_width,
+                                         app->input_height);
+            cancel_search(app);
+            llm_destroy(&app->llm);
+            PostQuitMessage(0);
+            return 0;
+        }
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
+                    PWSTR command_line, int show) {
+    INITCOMMONCONTROLSEX controls;
+    WNDCLASSEXW window_class;
+    WINDOWPLACEMENT placement;
+    App app;
+    HWND window;
+    MSG message;
+    HDC screen;
+    bool have_placement;
+    HRESULT core_result;
+    (void)previous;
+    (void)command_line;
+    SetProcessDPIAware();
+    memset(&app, 0, sizeof(app));
+    config_init(&app.config);
+    config_load(&app.config);
+    llm_init(&app.llm);
+    if (!history_init(&app.history)) {
+        MessageBoxW(NULL, L"Could not initialize translation history.",
+                    L"Tinta Translate", MB_OK | MB_ICONERROR);
+        config_free(&app.config);
+        llm_destroy(&app.llm);
+        return 1;
+    }
+    screen = GetDC(NULL);
+    app.dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+    if (screen) ReleaseDC(NULL, screen);
+    app.left_width = scale_value(&app, 280);
+    app.input_height = scale_value(&app, 180);
+    memset(&placement, 0, sizeof(placement));
+    placement.length = sizeof(placement);
+    have_placement = config_load_window_state(&placement,
+                                               &app.left_width,
+                                               &app.input_height);
+
+    controls.dwSize = sizeof(controls);
+    controls.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES |
+                     ICC_BAR_CLASSES;
+    InitCommonControlsEx(&controls);
+    core_result = TintaCoreInitialize();
+    if (FAILED(core_result)) {
+        MessageBoxW(NULL, L"Could not initialize the Markdown renderer.",
+                    L"Tinta Translate", MB_OK | MB_ICONERROR);
+        history_free(&app.history);
+        config_free(&app.config);
+        llm_destroy(&app.llm);
+        return 1;
+    }
+    memset(&window_class, 0, sizeof(window_class));
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    window_class.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    window_class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    window_class.lpszClassName = L"TintaTranslateMainWindow";
+    if (!RegisterClassExW(&window_class)) {
+        TintaCoreUninitialize();
+        history_free(&app.history);
+        config_free(&app.config);
+        llm_destroy(&app.llm);
+        return 1;
+    }
+    window = CreateWindowExW(0, window_class.lpszClassName, L"Tinta Translate",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, scale_value(&app, 1100),
+        scale_value(&app, 720), NULL, NULL, instance, &app);
+    if (!window) {
+        TintaCoreUninitialize();
+        history_free(&app.history);
+        config_free(&app.config);
+        llm_destroy(&app.llm);
+        return 1;
+    }
+    if (have_placement) {
+        placement.showCmd = show;
+        SetWindowPlacement(window, &placement);
+    } else {
+        ShowWindow(window, show);
+    }
+    UpdateWindow(window);
+    while (GetMessageW(&message, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    free(app.visible_indices);
+    free(app.current_source);
+    if (app.input_font) DeleteObject(app.input_font);
+    history_free(&app.history);
+    config_free(&app.config);
+    TintaCoreUninitialize();
+    return (int)message.wParam;
+}

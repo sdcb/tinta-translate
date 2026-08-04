@@ -1,0 +1,97 @@
+#include "config.h"
+#include "llm.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+typedef struct SmokeState {
+    LlmClient client;
+    size_t bytes;
+    bool success;
+    bool expect_cancel;
+    bool cancel_sent;
+} SmokeState;
+
+static LRESULT CALLBACK smoke_proc(HWND window, UINT message,
+                                   WPARAM wparam, LPARAM lparam) {
+    SmokeState *state = (SmokeState *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    (void)wparam;
+    if (message == WM_NCCREATE) {
+        CREATESTRUCTW *create = (CREATESTRUCTW *)lparam;
+        state = (SmokeState *)create->lpCreateParams;
+        SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state);
+        return TRUE;
+    }
+    if (message == WM_APP_LLM_CHUNK) {
+        LlmChunkMessage *chunk = (LlmChunkMessage *)lparam;
+        state->bytes += chunk->length;
+        free(chunk->utf8);
+        free(chunk);
+        if (state->expect_cancel && !state->cancel_sent) {
+            state->cancel_sent = true;
+            llm_cancel(&state->client);
+        }
+        return 0;
+    }
+    if (message == WM_APP_LLM_DONE) {
+        LlmDoneMessage *done = (LlmDoneMessage *)lparam;
+        state->success = state->expect_cancel
+            ? done->cancelled
+            : done->success && done->full_utf8 &&
+              done->full_utf8[0] && state->bytes > 0;
+        if (!state->success && done->error)
+            fwprintf(stderr, L"%s\n", done->error);
+        free(done->error);
+        free(done->full_utf8);
+        free(done);
+        llm_acknowledge(&state->client);
+        PostQuitMessage(state->success ? 0 : 1);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+
+int wmain(int argc, wchar_t **argv) {
+    const wchar_t *url = _wgetenv(L"TT_TEST_URL");
+    const wchar_t *model = _wgetenv(L"TT_TEST_MODEL");
+    const wchar_t *key = _wgetenv(L"TT_TEST_API_KEY");
+    WNDCLASSW window_class;
+    SmokeState state;
+    AppConfig config;
+    HWND window;
+    MSG message;
+    if (!url || !model || !key || !url[0] || !model[0] || !key[0]) {
+        fwprintf(stderr, L"Test environment is incomplete.\n");
+        return 2;
+    }
+    memset(&state, 0, sizeof(state));
+    state.expect_cancel = _wgetenv(L"TT_TEST_CANCEL") != NULL;
+    llm_init(&state.client);
+    config.endpoint = (wchar_t *)url;
+    config.model = (wchar_t *)model;
+    config.api_key = (wchar_t *)key;
+    config.prompt = (wchar_t *)TT_DEFAULT_PROMPT;
+    memset(&window_class, 0, sizeof(window_class));
+    window_class.lpfnWndProc = smoke_proc;
+    window_class.hInstance = GetModuleHandleW(NULL);
+    window_class.lpszClassName = L"TintaTranslateSmokeWindow";
+    if (!RegisterClassW(&window_class)) return 2;
+    window = CreateWindowExW(0, window_class.lpszClassName, L"", 0,
+        0, 0, 0, 0, HWND_MESSAGE, NULL, window_class.hInstance, &state);
+    if (!window || !llm_start(&state.client, window, &config,
+                              argc > 1 ? argv[1] : L"hello")) {
+        llm_destroy(&state.client);
+        return 2;
+    }
+    while (GetMessageW(&message, NULL, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    llm_destroy(&state.client);
+    if (state.success)
+        printf("%s API smoke test passed (%zu bytes)\n",
+               state.expect_cancel ? "cancellation" : "streaming", state.bytes);
+    return (int)message.wParam;
+}
