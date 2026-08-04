@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #if TINTA_ENABLE_REMOTE_IMAGES
+#include <process.h>
 #include <urlmon.h>
 #endif
 
@@ -723,7 +724,7 @@ void tinta_app_destroy(TintaApp *app) {
 }
 
 #if TINTA_ENABLE_REMOTE_IMAGES
-static DWORD WINAPI remote_worker(void *parameter) {
+static unsigned __stdcall remote_worker(void *parameter) {
     RemoteWork *work=(RemoteWork *)parameter;
     RemoteResult *result=(RemoteResult *)calloc(1,sizeof(*result));
     TintaImageAsync *async = work->async;
@@ -854,7 +855,8 @@ static bool start_remote_image(TintaApp *app, size_t image_index) {
     TintaImageAsync *async = app->image_async;
     TintaImageResource *image;
     RemoteWork *work;
-    HANDLE thread;
+    uintptr_t thread;
+    HANDLE handle;
     if (!async || image_index >= app->image_resources.len) return false;
     image = TINTA_VEC_PTR(TintaImageResource, app->image_resources, image_index);
     if (image->state != 0) return image->state > 0;
@@ -911,7 +913,7 @@ static bool start_remote_image(TintaApp *app, size_t image_index) {
     ReleaseSRWLockExclusive(&async->results_lock);
     InterlockedIncrement(&async->active_workers);
     image_async_add_ref(async);
-    thread = CreateThread(NULL, 0, remote_worker, work, 0, NULL);
+    thread = _beginthreadex(NULL, 0, remote_worker, work, 0, NULL);
     if (!thread) {
         InterlockedDecrement(&async->active_workers);
         image_async_release(async);
@@ -923,7 +925,8 @@ static bool start_remote_image(TintaApp *app, size_t image_index) {
         free(work);
         return false;
     }
-    CloseHandle(thread);
+    handle = (HANDLE)thread;
+    CloseHandle(handle);
     return true;
 }
 #endif

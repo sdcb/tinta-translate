@@ -66,20 +66,39 @@ jobs:
   mingw:
     name: ${{ matrix.architecture.name }}
     runs-on: windows-latest
+    env:
+      MINGW_VERSION: 16.1.0-rt_v14-rev1
     strategy:
       fail-fast: false
       matrix:
         architecture:
           - name: mingw-x64
-            mingw_root: C:/mingw64
+            mingw_asset: x86_64-16.1.0-release-win32-seh-ucrt-rt_v14-rev1.7z
+            mingw_dir: mingw64
           - name: mingw-x86
-            mingw_root: C:/mingw32
+            mingw_asset: i686-16.1.0-release-win32-dwarf-ucrt-rt_v14-rev1.7z
+            mingw_dir: mingw32
     steps:
       - uses: actions/checkout@v7
 
+      - name: Download MinGW
+        run: |
+          $toolRoot = Join-Path $env:RUNNER_TEMP "mingw"
+          $archive = Join-Path $env:RUNNER_TEMP "${{ matrix.architecture.mingw_asset }}"
+          $url = "https://github.com/niXman/mingw-builds-binaries/releases/download/$env:MINGW_VERSION/${{ matrix.architecture.mingw_asset }}"
+          New-Item -ItemType Directory -Force -Path $toolRoot | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          7z x $archive "-o$toolRoot" -y
+
+      - name: Inspect MinGW
+        run: |
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
+          $env:Path = "$mingw/bin;$env:Path"
+          gcc -v
+
       - name: Configure
         run: |
-          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
           $env:Path = "$mingw/bin;$env:Path"
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=MinSizeRel `
@@ -94,21 +113,31 @@ jobs:
 
       - name: Build
         run: |
-          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
           $env:Path = "$mingw/bin;$env:Path"
           cmake --build build --parallel
 
       - name: Test
         run: |
-          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
           $env:Path = "$mingw/bin;$env:Path"
           ctest --test-dir build --output-on-failure
 
       - name: Package
         run: |
-          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
           $env:Path = "$mingw/bin;$env:Path"
           cmake --install build --prefix package
+
+      - name: Check package dependencies
+        run: |
+          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
+          $env:Path = "$mingw/bin;$env:Path"
+          $imports = & "$mingw/bin/objdump.exe" -p package/tinta_translate.exe
+          $imports | Where-Object { $_ -like '*DLL Name:*' }
+          if ($imports -match 'libwinpthread-1.dll') {
+            throw "Unexpected libwinpthread-1.dll dependency."
+          }
 
       - name: Upload package
         uses: actions/upload-artifact@v7
