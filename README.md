@@ -35,9 +35,10 @@ The standalone executable is:
 
     build\Release\tinta_translate.exe
 
-Release builds use the dynamic MSVC runtime (`/MD`) and are produced for x64,
-x86, and ARM64 by GitHub Actions. A current Microsoft Visual C++ Redistributable
-must be installed on the target system.
+GitHub Actions produces MSVC Release packages named `msvc-x64`, `msvc-x86`,
+and `msvc-arm64`, plus size-optimized MinGW packages named `mingw-x64` and
+`mingw-x86`. MSVC builds use the dynamic MSVC runtime (`/MD`), so a current
+Microsoft Visual C++ Redistributable must be installed on the target system.
 
 ## Configuration and storage
 

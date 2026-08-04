@@ -21,35 +21,95 @@ on:
       - vendor/**
 
 jobs:
-  windows:
+  msvc:
+    name: ${{ matrix.architecture.name }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         architecture:
-          - name: win-x64
+          - name: msvc-x64
             platform: x64
             run_tests: true
-          - name: win-x86
+          - name: msvc-x86
             platform: Win32
             run_tests: true
-          - name: win-arm64
+          - name: msvc-arm64
             platform: ARM64
             run_tests: false
     steps:
       - uses: actions/checkout@v7
+
       - name: Configure
         run: >-
           cmake -S . -B build -G "Visual Studio 18 2026"
           -A ${{ matrix.architecture.platform }}
           -DTINTA_TRANSLATE_BUILD_TESTS=ON
+
       - name: Build
         run: cmake --build build --config Release --parallel
+
       - name: Test
         if: matrix.architecture.run_tests
         run: ctest --test-dir build -C Release --output-on-failure
+
       - name: Package
         run: cmake --install build --config Release --prefix package
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: tinta-translate-${{ matrix.architecture.name }}
+          path: package
+          if-no-files-found: error
+
+  mingw:
+    name: ${{ matrix.architecture.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture:
+          - name: mingw-x64
+            mingw_root: C:\mingw64
+          - name: mingw-x86
+            mingw_root: C:\mingw32
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: |
+          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $env:Path = "$mingw\bin;$env:Path"
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=MinSizeRel `
+            -DCMAKE_C_COMPILER="$mingw/bin/gcc.exe" `
+            -DCMAKE_RC_COMPILER="$mingw/bin/windres.exe" `
+            -DCMAKE_AR="$mingw/bin/gcc-ar.exe" `
+            -DCMAKE_RANLIB="$mingw/bin/gcc-ranlib.exe" `
+            -DCMAKE_NM="$mingw/bin/gcc-nm.exe" `
+            -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG -ffunction-sections -fdata-sections -flto=auto" `
+            -DCMAKE_EXE_LINKER_FLAGS_MINSIZEREL="-flto=auto -Wl,--gc-sections -Wl,--strip-all" `
+            -DTINTA_TRANSLATE_BUILD_TESTS=ON
+
+      - name: Build
+        run: |
+          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $env:Path = "$mingw\bin;$env:Path"
+          cmake --build build --parallel
+
+      - name: Test
+        run: |
+          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $env:Path = "$mingw\bin;$env:Path"
+          ctest --test-dir build --output-on-failure
+
+      - name: Package
+        run: |
+          $mingw = "${{ matrix.architecture.mingw_root }}"
+          $env:Path = "$mingw\bin;$env:Path"
+          cmake --install build --prefix package
+
       - name: Upload package
         uses: actions/upload-artifact@v7
         with:
