@@ -20,6 +20,8 @@
 #define SEARCH_TIMER 1
 #define SPLITTER_GAP 3
 #define SPLITTER_HIT 6
+#define OUTPUT_REASONING_THEME TINTA_THEME_PAPER
+#define OUTPUT_CONTENT_THEME TINTA_THEME_ARCTIC
 
 typedef struct SearchResult {
     unsigned generation;
@@ -364,6 +366,10 @@ static bool begin_markdown_stream(App *app) {
                         (LPARAM)&begin) != 0;
 }
 
+static void set_output_theme(App *app, TintaBuiltinTheme theme) {
+    SendMessageW(app->output, TMM_SETBUILTINTHEME, (WPARAM)theme, 0);
+}
+
 static void begin_translation(App *app) {
     wchar_t *source;
     wchar_t *check;
@@ -401,6 +407,7 @@ static void begin_translation(App *app) {
     app->live_ttft_ms = 0.0;
     app->live_content_ms = 0.0;
     SetWindowTextW(app->output, L"");
+    set_output_theme(app, OUTPUT_REASONING_THEME);
     if (!begin_markdown_stream(app) ||
         !llm_start(&app->llm, app->window, &app->config,
                    app->current_mode, source)) {
@@ -425,6 +432,7 @@ static void restore_history(App *app, size_t index) {
         return;
     }
     SetWindowTextW(app->input, record.source);
+    set_output_theme(app, OUTPUT_CONTENT_THEME);
     SetWindowTextW(app->output, record.result);
     if (record.has_mode) {
         _snwprintf_s(label, _countof(label), _TRUNCATE,
@@ -600,8 +608,7 @@ static bool create_controls(App *app) {
                         TINTA_OPTION_MOUSE_ZOOM |
                         TINTA_OPTION_CODE_COPY_BUTTON;
         SendMessageW(app->output, TMM_SETOPTIONS, 0, (LPARAM)&options);
-        SendMessageW(app->output, TMM_SETBUILTINTHEME,
-                     (WPARAM)TINTA_THEME_PAPER, 0);
+        set_output_theme(app, OUTPUT_REASONING_THEME);
     }
     return true;
 }
@@ -746,6 +753,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 if (!app->reasoning_started)
                     app->live_ttft_ms = chunk->elapsed_ms;
                 app->live_content_ms = chunk->elapsed_ms;
+                set_output_theme(app, OUTPUT_CONTENT_THEME);
                 if (!begin_markdown_stream(app)) {
                     set_status(app, L"Could not reset the Markdown stream.");
                     llm_cancel(&app->llm);

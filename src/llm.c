@@ -227,6 +227,13 @@ static bool post_sse_text(SseState *state, enum LlmChunkKind kind,
                       text_length, time_ms);
 }
 
+static cJSON *json_nonempty_string(const cJSON *object, const char *name) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    return cJSON_IsString(item) && item->valuestring && item->valuestring[0]
+        ? item
+        : NULL;
+}
+
 static bool process_sse_data(const char *data, size_t length,
                              SseState *state) {
     cJSON *root;
@@ -249,8 +256,9 @@ static bool process_sse_data(const char *data, size_t length,
     choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
     choice = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
     delta = choice ? cJSON_GetObjectItemCaseSensitive(choice, "delta") : NULL;
-    reasoning = delta
-        ? cJSON_GetObjectItemCaseSensitive(delta, "reasoning_content") : NULL;
+    reasoning = delta ? json_nonempty_string(delta, "reasoning_content") : NULL;
+    if (!reasoning && delta)
+        reasoning = json_nonempty_string(delta, "reasoning");
     content = delta ? cJSON_GetObjectItemCaseSensitive(delta, "content") : NULL;
     if (!post_sse_text(state, LLM_CHUNK_REASONING, reasoning) ||
         !post_sse_text(state, LLM_CHUNK_CONTENT, content)) {
