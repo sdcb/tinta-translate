@@ -25,6 +25,25 @@ typedef struct ByteBuffer {
     size_t capacity;
 } ByteBuffer;
 
+typedef struct SseState {
+    HWND window;
+    ByteBuffer *complete;
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER started;
+    TranslationStats stats;
+    bool first_output_seen;
+    bool content_started;
+    bool done;
+} SseState;
+
+static double elapsed_ms(const SseState *state) {
+    LARGE_INTEGER now;
+    if (!state->started.QuadPart || !state->frequency.QuadPart) return 0.0;
+    QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - state->started.QuadPart) * 1000.0 /
+           (double)state->frequency.QuadPart;
+}
+
 static bool buffer_append(ByteBuffer *buffer, const char *data, size_t length) {
     char *grown;
     size_t needed;
@@ -82,6 +101,7 @@ static char *build_request_json(const WorkerArgs *args) {
     cJSON *messages = NULL;
     cJSON *system = NULL;
     cJSON *user = NULL;
+    cJSON *stream_options = NULL;
     char *model = NULL;
     char *prompt = NULL;
     char *input = NULL;
@@ -94,9 +114,11 @@ static char *build_request_json(const WorkerArgs *args) {
     messages = cJSON_CreateArray();
     system = cJSON_CreateObject();
     user = cJSON_CreateObject();
-    if (!root || !messages || !system || !user) goto done;
+    stream_options = cJSON_CreateObject();
+    if (!root || !messages || !system || !user || !stream_options) goto done;
     if (!cJSON_AddStringToObject(root, "model", model) ||
         !cJSON_AddBoolToObject(root, "stream", 1) ||
+        !cJSON_AddBoolToObject(stream_options, "include_usage", 1) ||
         !cJSON_AddStringToObject(system, "role", "system") ||
         !cJSON_AddStringToObject(system, "content", prompt) ||
         !cJSON_AddStringToObject(user, "role", "user") ||
@@ -107,11 +129,14 @@ static char *build_request_json(const WorkerArgs *args) {
     user = NULL;
     cJSON_AddItemToObject(root, "messages", messages);
     messages = NULL;
+    cJSON_AddItemToObject(root, "stream_options", stream_options);
+    stream_options = NULL;
     result = cJSON_PrintUnformatted(root);
 done:
     cJSON_Delete(system);
     cJSON_Delete(user);
     cJSON_Delete(messages);
+    cJSON_Delete(stream_options);
     cJSON_Delete(root);
     free(model);
     free(prompt);
@@ -119,7 +144,8 @@ done:
     return result;
 }
 
-static bool post_delta(HWND window, const char *value, size_t length) {
+static bool post_delta(HWND window, enum LlmChunkKind kind,
+                       const char *value, size_t length, double time_ms) {
     LlmChunkMessage *message;
     if (length == 0) return true;
     message = (LlmChunkMessage *)calloc(1, sizeof(*message));
@@ -130,7 +156,9 @@ static bool post_delta(HWND window, const char *value, size_t length) {
         return false;
     }
     memcpy(message->utf8, value, length);
+    message->kind = kind;
     message->length = length;
+    message->elapsed_ms = time_ms;
     if (!PostMessageW(window, WM_APP_LLM_CHUNK, 0, (LPARAM)message)) {
         free(message->utf8);
         free(message);
@@ -139,41 +167,99 @@ static bool post_delta(HWND window, const char *value, size_t length) {
     return true;
 }
 
-static bool process_sse_data(HWND window, const char *data, size_t length,
-                             ByteBuffer *complete, bool *done) {
+static uint64_t json_uint64(const cJSON *object, const char *name) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0.0) return 0;
+    return (uint64_t)item->valuedouble;
+}
+
+static void parse_usage(const cJSON *root, TranslationStats *stats) {
+    cJSON *usage = cJSON_GetObjectItemCaseSensitive(root, "usage");
+    cJSON *details;
+    cJSON *reasoning;
+    if (!cJSON_IsObject(usage)) return;
+    stats->has_usage = true;
+    stats->prompt_tokens = json_uint64(usage, "prompt_tokens");
+    stats->completion_tokens = json_uint64(usage, "completion_tokens");
+    stats->prompt_cache_hit_tokens =
+        json_uint64(usage, "prompt_cache_hit_tokens");
+    stats->prompt_cache_miss_tokens =
+        json_uint64(usage, "prompt_cache_miss_tokens");
+    reasoning = cJSON_GetObjectItemCaseSensitive(usage, "reasoning_tokens");
+    if (!cJSON_IsNumber(reasoning)) {
+        details = cJSON_GetObjectItemCaseSensitive(
+            usage, "completion_tokens_details");
+        reasoning = cJSON_IsObject(details)
+            ? cJSON_GetObjectItemCaseSensitive(details, "reasoning_tokens")
+            : NULL;
+    }
+    if (cJSON_IsNumber(reasoning) && reasoning->valuedouble >= 0.0) {
+        stats->has_reasoning_tokens = true;
+        stats->reasoning_tokens = (uint64_t)reasoning->valuedouble;
+    }
+}
+
+static bool post_sse_text(SseState *state, enum LlmChunkKind kind,
+                          const cJSON *item) {
+    size_t text_length;
+    double time_ms;
+    if (!cJSON_IsString(item) || !item->valuestring ||
+        !item->valuestring[0]) return true;
+    if (kind == LLM_CHUNK_REASONING && state->content_started) return true;
+    time_ms = elapsed_ms(state);
+    if (!state->first_output_seen) {
+        state->first_output_seen = true;
+        state->stats.has_first_output = true;
+        state->stats.first_output_ms = time_ms;
+    }
+    if (kind == LLM_CHUNK_CONTENT && !state->content_started) {
+        state->content_started = true;
+        state->stats.has_first_content = true;
+        state->stats.first_content_ms = time_ms;
+    }
+    text_length = strlen(item->valuestring);
+    if (kind == LLM_CHUNK_CONTENT &&
+        !buffer_append(state->complete, item->valuestring, text_length))
+        return false;
+    return post_delta(state->window, kind, item->valuestring,
+                      text_length, time_ms);
+}
+
+static bool process_sse_data(const char *data, size_t length,
+                             SseState *state) {
     cJSON *root;
     cJSON *choices;
     cJSON *choice;
     cJSON *delta;
     cJSON *content;
+    cJSON *reasoning;
     while (length > 0 && (*data == ' ' || *data == '\t')) {
         ++data;
         --length;
     }
     if (length == 6 && memcmp(data, "[DONE]", 6) == 0) {
-        *done = true;
+        state->done = true;
         return true;
     }
     root = cJSON_ParseWithLength(data, length);
     if (!root) return false;
+    parse_usage(root, &state->stats);
     choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
     choice = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
     delta = choice ? cJSON_GetObjectItemCaseSensitive(choice, "delta") : NULL;
+    reasoning = delta
+        ? cJSON_GetObjectItemCaseSensitive(delta, "reasoning_content") : NULL;
     content = delta ? cJSON_GetObjectItemCaseSensitive(delta, "content") : NULL;
-    if (cJSON_IsString(content) && content->valuestring) {
-        size_t content_length = strlen(content->valuestring);
-        if (!buffer_append(complete, content->valuestring, content_length) ||
-            !post_delta(window, content->valuestring, content_length)) {
-            cJSON_Delete(root);
-            return false;
-        }
+    if (!post_sse_text(state, LLM_CHUNK_REASONING, reasoning) ||
+        !post_sse_text(state, LLM_CHUNK_CONTENT, content)) {
+        cJSON_Delete(root);
+        return false;
     }
     cJSON_Delete(root);
     return true;
 }
 
-static bool consume_sse(HWND window, ByteBuffer *pending, ByteBuffer *complete,
-                        bool *done) {
+static bool consume_sse(ByteBuffer *pending, SseState *state) {
     size_t start = 0;
     size_t i;
     for (i = 0; i < pending->length; ++i) {
@@ -182,11 +268,10 @@ static bool consume_sse(HWND window, ByteBuffer *pending, ByteBuffer *complete,
             const char *line = pending->data + start;
             if (length > 0 && line[length - 1] == '\r') --length;
             if (length >= 5 && memcmp(line, "data:", 5) == 0) {
-                if (!process_sse_data(window, line + 5, length - 5,
-                                      complete, done)) return false;
+                if (!process_sse_data(line + 5, length - 5, state)) return false;
             }
             start = i + 1;
-            if (*done) break;
+            if (state->done) break;
         }
     }
     if (start > 0) {
@@ -268,6 +353,7 @@ static unsigned __stdcall worker_main(void *parameter) {
     ByteBuffer pending = {0};
     ByteBuffer complete = {0};
     ByteBuffer error_body = {0};
+    SseState sse;
     LlmDoneMessage *done_message = NULL;
     wchar_t *error = NULL;
     bool stream_done = false;
@@ -276,6 +362,10 @@ static unsigned __stdcall worker_main(void *parameter) {
     DWORD status = 0;
     DWORD status_size = sizeof(status);
 
+    memset(&sse, 0, sizeof(sse));
+    sse.window = args->notify;
+    sse.complete = &complete;
+    QueryPerformanceFrequency(&sse.frequency);
     memset(&parts, 0, sizeof(parts));
     parts.dwStructSize = sizeof(parts);
     parts.dwSchemeLength = (DWORD)-1;
@@ -336,6 +426,7 @@ static unsigned __stdcall worker_main(void *parameter) {
     }
     json = build_request_json(args);
     if (!json || strlen(json) > MAXDWORD) goto memory_error;
+    QueryPerformanceCounter(&sse.started);
     if (!WinHttpAddRequestHeaders(request, authorization, (DWORD)-1L,
                                    WINHTTP_ADDREQ_FLAG_ADD |
                                    WINHTTP_ADDREQ_FLAG_REPLACE) ||
@@ -390,21 +481,28 @@ static unsigned __stdcall worker_main(void *parameter) {
             break;
         }
         if (!buffer_append(&pending, temporary, read) ||
-            !consume_sse(args->notify, &pending, &complete, &stream_done)) {
+            !consume_sse(&pending, &sse)) {
             free(temporary);
             error = tt_wcsdup(L"Invalid or unsupported SSE response.");
             break;
         }
+        stream_done = sse.done;
         free(temporary);
     }
     if (!cancelled && !error) {
         if (!stream_done) error = tt_wcsdup(L"The stream ended before [DONE].");
+        else if (!sse.content_started || complete.length == 0)
+            error = tt_wcsdup(L"The response did not contain final content.");
         else success = true;
     }
     goto done;
 memory_error:
     error = tt_wcsdup(L"Not enough memory to complete the request.");
 done:
+    if (sse.started.QuadPart) {
+        sse.stats.has_finished = true;
+        sse.stats.finished_ms = elapsed_ms(&sse);
+    }
     if (request) close_active_request(client, request);
     if (connection) WinHttpCloseHandle(connection);
     if (session) WinHttpCloseHandle(session);
@@ -415,6 +513,7 @@ done:
         done_message->error = error;
         error = NULL;
         done_message->full_utf8 = complete.data;
+        done_message->stats = sse.stats;
         complete.data = NULL;
     }
     free(error);

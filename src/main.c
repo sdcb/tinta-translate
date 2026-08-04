@@ -18,7 +18,8 @@
 #define WM_APP_OPEN_SETTINGS (WM_APP + 1)
 #define WM_APP_SEARCH_DONE   (WM_APP + 2)
 #define SEARCH_TIMER 1
-#define SPLITTER_SIZE 6
+#define SPLITTER_GAP 3
+#define SPLITTER_HIT 6
 
 typedef struct SearchResult {
     unsigned generation;
@@ -55,6 +56,10 @@ struct App {
     HistoryStore history;
     LlmClient llm;
     wchar_t *current_source;
+    bool reasoning_started;
+    bool content_started;
+    double live_ttft_ms;
+    double live_content_ms;
     size_t *visible_indices;
     size_t visible_count;
     bool filter_active;
@@ -69,6 +74,83 @@ static int scale_value(const App *app, int value) {
 
 static void set_status(App *app, const wchar_t *text) {
     SendMessageW(app->status, SB_SETTEXTW, 0, (LPARAM)(text ? text : L""));
+    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)L"");
+    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)L"");
+    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)L"");
+}
+
+static void set_status_stats(App *app, const wchar_t *label,
+                             const TranslationStats *stats) {
+    wchar_t tokens[128] = L"";
+    wchar_t latency[160] = L"";
+    wchar_t speed[128] = L"";
+    uint64_t total;
+    double generation_ms = 0.0;
+    double tokens_per_second = 0.0;
+    set_status(app, label);
+    if (!stats) return;
+    total = stats->prompt_tokens + stats->completion_tokens;
+    if (stats->has_usage) {
+        if (stats->has_reasoning_tokens) {
+            _snwprintf_s(tokens, _countof(tokens), _TRUNCATE,
+                L"P:%llu C:%llu R:%llu T:%llu",
+                (unsigned long long)stats->prompt_tokens,
+                (unsigned long long)stats->completion_tokens,
+                (unsigned long long)stats->reasoning_tokens,
+                (unsigned long long)total);
+        } else {
+            _snwprintf_s(tokens, _countof(tokens), _TRUNCATE,
+                L"P:%llu C:%llu T:%llu",
+                (unsigned long long)stats->prompt_tokens,
+                (unsigned long long)stats->completion_tokens,
+                (unsigned long long)total);
+        }
+    }
+    if (stats->has_first_output) {
+        if (stats->has_first_content) {
+            _snwprintf_s(latency, _countof(latency), _TRUNCATE,
+                L"TTFT %.2fs  Content %.2fs",
+                stats->first_output_ms / 1000.0,
+                stats->first_content_ms / 1000.0);
+        } else {
+            _snwprintf_s(latency, _countof(latency), _TRUNCATE,
+                L"TTFT %.2fs", stats->first_output_ms / 1000.0);
+        }
+    }
+    if (stats->has_finished) {
+        if (stats->has_first_output &&
+            stats->finished_ms > stats->first_output_ms) {
+            generation_ms = stats->finished_ms - stats->first_output_ms;
+            if (stats->has_usage)
+                tokens_per_second =
+                    (double)stats->completion_tokens * 1000.0 / generation_ms;
+        }
+        if (tokens_per_second > 0.0) {
+            _snwprintf_s(speed, _countof(speed), _TRUNCATE,
+                L"%.1f tok/s  %.2fs", tokens_per_second,
+                stats->finished_ms / 1000.0);
+        } else {
+            _snwprintf_s(speed, _countof(speed), _TRUNCATE,
+                L"%.2fs", stats->finished_ms / 1000.0);
+        }
+    }
+    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)tokens);
+    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)latency);
+    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)speed);
+}
+
+static void set_live_phase_status(App *app, const wchar_t *phase) {
+    wchar_t latency[160];
+    set_status(app, phase);
+    if (app->live_content_ms > 0.0) {
+        _snwprintf_s(latency, _countof(latency), _TRUNCATE,
+            L"TTFT %.2fs  Content %.2fs",
+            app->live_ttft_ms / 1000.0, app->live_content_ms / 1000.0);
+    } else {
+        _snwprintf_s(latency, _countof(latency), _TRUNCATE,
+            L"TTFT %.2fs", app->live_ttft_ms / 1000.0);
+    }
+    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)latency);
 }
 
 static size_t visible_count(const App *app) {
@@ -176,8 +258,9 @@ static void layout_controls(App *app) {
     int status_height;
     int row_height = scale_value(app, 26);
     int button_width = scale_value(app, 82);
-    int splitter = scale_value(app, SPLITTER_SIZE);
+    int splitter_gap = scale_value(app, SPLITTER_GAP);
     int left;
+    int left_content_right;
     int right_x;
     int right_width;
     int work_height;
@@ -189,8 +272,21 @@ static void layout_controls(App *app) {
     SendMessageW(app->status, WM_SIZE, 0, 0);
     {
         RECT status_rect;
+        int parts[4];
+        int tokens_width = scale_value(app, 205);
+        int latency_width = scale_value(app, 230);
+        int speed_width = scale_value(app, 140);
+        int status_width;
         GetWindowRect(app->status, &status_rect);
         status_height = status_rect.bottom - status_rect.top;
+        status_width = status_rect.right - status_rect.left;
+        parts[0] = status_width - tokens_width - latency_width - speed_width;
+        if (parts[0] < scale_value(app, 140))
+            parts[0] = scale_value(app, 140);
+        parts[1] = parts[0] + tokens_width;
+        parts[2] = parts[1] + latency_width;
+        parts[3] = -1;
+        SendMessageW(app->status, SB_SETPARTS, 4, (LPARAM)parts);
     }
     work_height = height - status_height;
     left = app->left_width;
@@ -198,20 +294,24 @@ static void layout_controls(App *app) {
     if (left > width - scale_value(app, 390)) left = width - scale_value(app, 390);
     if (left < scale_value(app, 120)) left = scale_value(app, 120);
     app->left_width = left;
-    right_x = left + splitter;
+    left_content_right = left - splitter_gap;
+    right_x = left + splitter_gap;
     right_width = width - right_x;
 
     MoveWindow(app->search, margin, margin,
-               left - margin * 2, row_height, TRUE);
+               left_content_right - margin, row_height, TRUE);
     MoveWindow(app->delete_button, margin,
                work_height - margin - row_height,
-               (left - margin * 3) / 2, row_height, TRUE);
+               (left_content_right - margin * 2 - gap) / 2,
+               row_height, TRUE);
     MoveWindow(app->clear_button,
-               margin * 2 + (left - margin * 3) / 2,
+               margin + gap +
+               (left_content_right - margin * 2 - gap) / 2,
                work_height - margin - row_height,
-               (left - margin * 3) / 2, row_height, TRUE);
+               (left_content_right - margin * 2 - gap) / 2,
+               row_height, TRUE);
     MoveWindow(app->history_list, margin, margin + row_height + gap,
-               left - margin * 2,
+               left_content_right - margin,
                work_height - margin * 3 - row_height * 2 - gap, TRUE);
 
     MoveWindow(app->settings_button,
@@ -228,11 +328,11 @@ static void layout_controls(App *app) {
         app->input_height = work_height - input_top - scale_value(app, 120);
     if (app->input_height < scale_value(app, 60))
         app->input_height = scale_value(app, 60);
-    MoveWindow(app->input, right_x + margin, input_top,
-               right_width - margin * 2, app->input_height, TRUE);
-    output_top = input_top + app->input_height + splitter;
-    MoveWindow(app->output, right_x + margin, output_top,
-               right_width - margin * 2,
+    MoveWindow(app->input, right_x, input_top,
+               right_width - margin, app->input_height, TRUE);
+    output_top = input_top + app->input_height + splitter_gap;
+    MoveWindow(app->output, right_x, output_top,
+               right_width - margin,
                work_height - output_top - margin, TRUE);
 }
 
@@ -250,10 +350,19 @@ static void show_settings(App *app) {
     config_show_dialog(app->window, &app->config);
 }
 
+static bool begin_markdown_stream(App *app) {
+    TintaStreamBegin begin;
+    memset(&begin, 0, sizeof(begin));
+    begin.cb_size = sizeof(begin);
+    begin.format = TINTA_FORMAT_MARKDOWN;
+    begin.refresh_interval_ms = 30;
+    return SendMessageW(app->output, TMM_STREAM_BEGIN, 0,
+                        (LPARAM)&begin) != 0;
+}
+
 static void begin_translation(App *app) {
     wchar_t *source;
     wchar_t *check;
-    TintaStreamBegin begin;
     if (llm_is_running(&app->llm)) {
         set_status(app, L"Stopping...");
         llm_cancel(&app->llm);
@@ -282,12 +391,12 @@ static void begin_translation(App *app) {
     cancel_search(app);
     free(app->current_source);
     app->current_source = source;
+    app->reasoning_started = false;
+    app->content_started = false;
+    app->live_ttft_ms = 0.0;
+    app->live_content_ms = 0.0;
     SetWindowTextW(app->output, L"");
-    memset(&begin, 0, sizeof(begin));
-    begin.cb_size = sizeof(begin);
-    begin.format = TINTA_FORMAT_MARKDOWN;
-    begin.refresh_interval_ms = 30;
-    if (!SendMessageW(app->output, TMM_STREAM_BEGIN, 0, (LPARAM)&begin) ||
+    if (!begin_markdown_stream(app) ||
         !llm_start(&app->llm, app->window, &app->config, source)) {
         SendMessageW(app->output, TMM_STREAM_CANCEL, 0, 0);
         set_status(app, L"Could not start translation.");
@@ -305,7 +414,10 @@ static void restore_history(App *app, size_t index) {
     }
     SetWindowTextW(app->input, record.source);
     SetWindowTextW(app->output, record.result);
-    set_status(app, record.created ? record.created : L"History item loaded");
+    set_status_stats(app,
+        record.created ? record.created : L"History item loaded",
+        record.stats.has_usage || record.stats.has_first_output
+            ? &record.stats : NULL);
     history_record_free(&record);
 }
 
@@ -603,6 +715,27 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         case WM_APP_LLM_CHUNK: {
             LlmChunkMessage *chunk = (LlmChunkMessage *)lparam;
             TintaStreamChunk stream;
+            if (chunk->kind == LLM_CHUNK_REASONING) {
+                if (!app->reasoning_started) {
+                    app->reasoning_started = true;
+                    app->live_ttft_ms = chunk->elapsed_ms;
+                    set_live_phase_status(app, L"Thinking...");
+                }
+            } else if (chunk->kind == LLM_CHUNK_CONTENT &&
+                       !app->content_started) {
+                app->content_started = true;
+                if (!app->reasoning_started)
+                    app->live_ttft_ms = chunk->elapsed_ms;
+                app->live_content_ms = chunk->elapsed_ms;
+                if (!begin_markdown_stream(app)) {
+                    set_status(app, L"Could not reset the Markdown stream.");
+                    llm_cancel(&app->llm);
+                    free(chunk->utf8);
+                    free(chunk);
+                    return 0;
+                }
+                set_live_phase_status(app, L"Answering...");
+            }
             memset(&stream, 0, sizeof(stream));
             stream.cb_size = sizeof(stream);
             stream.utf8 = chunk->utf8;
@@ -624,11 +757,13 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                         ? L"ZH→EN" : L"EN→ZH";
                     if (!history_append(&app->history, direction,
                                         app->config.model,
-                                        app->current_source, result)) {
+                                        app->current_source, result,
+                                        &done->stats)) {
                         set_status(app, L"Translated, but history could not be saved.");
                     } else {
                         begin_search(app);
-                        set_status(app, L"Translation complete.");
+                        set_status_stats(app, L"Translation complete.",
+                                         &done->stats);
                     }
                 }
                 free(result);
@@ -657,7 +792,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             int x = GET_X_LPARAM(lparam);
             int y = GET_Y_LPARAM(lparam);
             RECT output;
-            int splitter = scale_value(app, SPLITTER_SIZE);
+            int splitter = scale_value(app, SPLITTER_HIT);
             GetWindowRect(app->output, &output);
             MapWindowPoints(NULL, window, (POINT *)&output, 2);
             if (abs(x - app->left_width) <= splitter) app->drag_mode = 1;
@@ -690,7 +825,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             if (LOWORD(lparam) == HTCLIENT) {
                 POINT point;
                 RECT output;
-                int splitter = scale_value(app, SPLITTER_SIZE);
+                int splitter = scale_value(app, SPLITTER_HIT);
                 GetCursorPos(&point);
                 ScreenToClient(window, &point);
                 GetWindowRect(app->output, &output);

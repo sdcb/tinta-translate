@@ -23,6 +23,7 @@ int wmain(void) {
     size_t *matches = NULL;
     size_t match_count = 0;
     FILE *file = NULL;
+    TranslationStats stats;
 
     url = tt_normalize_endpoint(L" https://api.deepseek.com/ ");
     CHECK(url && wcscmp(url, L"https://api.deepseek.com/chat/completions") == 0);
@@ -44,6 +45,18 @@ int wmain(void) {
     free(wide);
 
     memset(&history, 0, sizeof(history));
+    memset(&stats, 0, sizeof(stats));
+    stats.has_usage = true;
+    stats.has_first_output = true;
+    stats.has_first_content = true;
+    stats.has_finished = true;
+    stats.prompt_tokens = 10;
+    stats.completion_tokens = 20;
+    stats.prompt_cache_hit_tokens = 4;
+    stats.prompt_cache_miss_tokens = 6;
+    stats.first_output_ms = 250.0;
+    stats.first_content_ms = 900.0;
+    stats.finished_ms = 1900.0;
     GetTempPathW(_countof(temporary), temporary);
     _snwprintf_s(history.path, _countof(history.path), _TRUNCATE,
                  L"%stinta-translate-test-%lu.jsonl",
@@ -51,11 +64,28 @@ int wmain(void) {
     DeleteFileW(history.path);
     CHECK(history_reload(&history));
     CHECK(history_append(&history, L"ZH→EN", L"test-model",
-                          L"你好", L"Hello"));
+                          L"你好", L"Hello", &stats));
     CHECK(history.count == 1);
+    CHECK(_wfopen_s(&file, history.path, L"rb") == 0);
+    {
+        char persisted[4096];
+        CHECK(fgets(persisted, sizeof(persisted), file) != NULL);
+        CHECK(strstr(persisted, "\"first_output_ms\":250") != NULL);
+        CHECK(strstr(persisted, "\"finished_ms\":1900") != NULL);
+        CHECK(strstr(persisted, "tokens_per_second") == NULL);
+        CHECK(strstr(persisted, "generation_ms") == NULL);
+        CHECK(strstr(persisted, "\"total_tokens\"") == NULL);
+    }
+    fclose(file);
+    file = NULL;
     CHECK(history_load_record(&history, 0, &record));
     CHECK(wcscmp(record.source, L"你好") == 0);
     CHECK(wcscmp(record.result, L"Hello") == 0);
+    CHECK(record.stats.prompt_tokens == 10);
+    CHECK(record.stats.completion_tokens == 20);
+    CHECK(record.stats.first_output_ms == 250.0);
+    CHECK(record.stats.first_content_ms == 900.0);
+    CHECK(record.stats.finished_ms == 1900.0);
     history_record_free(&record);
     CHECK(history_search(&history, L"hello", &matches, &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 0);
@@ -65,7 +95,7 @@ int wmain(void) {
     fclose(file);
     CHECK(history_reload(&history) && history.count == 1);
     CHECK(history_append(&history, L"EN→ZH", L"test-model",
-                          L"world", L"世界"));
+                          L"world", L"世界", NULL));
     CHECK(history_reload(&history) && history.count == 2);
     CHECK(history_delete(&history, 0));
     CHECK(history.count == 1);
@@ -77,4 +107,3 @@ int wmain(void) {
     history_free(&history);
     return 0;
 }
-

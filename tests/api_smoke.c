@@ -8,10 +8,12 @@
 
 typedef struct SmokeState {
     LlmClient client;
-    size_t bytes;
+    size_t reasoning_bytes;
+    size_t content_bytes;
     bool success;
     bool expect_cancel;
     bool cancel_sent;
+    TranslationStats stats;
 } SmokeState;
 
 static LRESULT CALLBACK smoke_proc(HWND window, UINT message,
@@ -26,7 +28,10 @@ static LRESULT CALLBACK smoke_proc(HWND window, UINT message,
     }
     if (message == WM_APP_LLM_CHUNK) {
         LlmChunkMessage *chunk = (LlmChunkMessage *)lparam;
-        state->bytes += chunk->length;
+        if (chunk->kind == LLM_CHUNK_REASONING)
+            state->reasoning_bytes += chunk->length;
+        else if (chunk->kind == LLM_CHUNK_CONTENT)
+            state->content_bytes += chunk->length;
         free(chunk->utf8);
         free(chunk);
         if (state->expect_cancel && !state->cancel_sent) {
@@ -40,7 +45,10 @@ static LRESULT CALLBACK smoke_proc(HWND window, UINT message,
         state->success = state->expect_cancel
             ? done->cancelled
             : done->success && done->full_utf8 &&
-              done->full_utf8[0] && state->bytes > 0;
+              done->full_utf8[0] && state->content_bytes > 0 &&
+              done->stats.has_usage && done->stats.has_first_output &&
+              done->stats.has_first_content && done->stats.has_finished;
+        state->stats = done->stats;
         if (!state->success && done->error)
             fwprintf(stderr, L"%s\n", done->error);
         free(done->error);
@@ -90,8 +98,22 @@ int wmain(int argc, wchar_t **argv) {
         DispatchMessageW(&message);
     }
     llm_destroy(&state.client);
-    if (state.success)
-        printf("%s API smoke test passed (%zu bytes)\n",
-               state.expect_cancel ? "cancellation" : "streaming", state.bytes);
+    if (state.success) {
+        printf("%s API smoke test passed (reasoning %zu, content %zu bytes)\n",
+               state.expect_cancel ? "cancellation" : "streaming",
+               state.reasoning_bytes, state.content_bytes);
+        if (!state.expect_cancel) {
+            printf("usage prompt=%llu completion=%llu cache_hit=%llu "
+                   "cache_miss=%llu first=%.1fms content=%.1fms "
+                   "finished=%.1fms\n",
+                   (unsigned long long)state.stats.prompt_tokens,
+                   (unsigned long long)state.stats.completion_tokens,
+                   (unsigned long long)state.stats.prompt_cache_hit_tokens,
+                   (unsigned long long)state.stats.prompt_cache_miss_tokens,
+                   state.stats.first_output_ms,
+                   state.stats.first_content_ms,
+                   state.stats.finished_ms);
+        }
+    }
     return (int)message.wParam;
 }

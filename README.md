@@ -9,7 +9,8 @@ renders the streamed Markdown response with the vendored Tinta Core control.
 - Chinese paragraphs to English and English paragraphs to Simplified Chinese.
 - Chinese or English word lookup with common meanings and five bilingual
   English usage examples.
-- Streaming SSE responses with a Stop action.
+- Streaming SSE responses with a Stop action. Thinking-model reasoning is
+  rendered live, then replaced when the final content stream begins.
 - Resizable history sidebar and input/output splitter.
 - Owner-data ListView backed by an indexed UTF-8 JSONL history file.
 - History search, single-item deletion, and clear-all confirmation.
@@ -49,6 +50,11 @@ The API key is encrypted for the current Windows user with DPAPI. History is
 stored as UTF-8 JSONL at:
 
     %LOCALAPPDATA%\TintaTranslate\history.jsonl
+
+New records contain raw server token counters and measured request event
+offsets for first output, first final content, and finish. Total tokens,
+generation duration, and tokens per second are derived for display and are
+not persisted.
 
 ## Optional live API smoke test
 

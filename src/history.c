@@ -187,7 +187,8 @@ static void make_id(char text[32]) {
 
 bool history_append(HistoryStore *store, const wchar_t *direction,
                     const wchar_t *model, const wchar_t *source,
-                    const wchar_t *result) {
+                    const wchar_t *result,
+                    const TranslationStats *stats) {
     cJSON *root = NULL;
     char *direction8 = NULL;
     char *model8 = NULL;
@@ -210,13 +211,58 @@ bool history_append(HistoryStore *store, const wchar_t *direction,
     format_utc_now(created);
     root = cJSON_CreateObject();
     if (!root ||
-        !cJSON_AddNumberToObject(root, "version", 1) ||
+        !cJSON_AddNumberToObject(root, "version", 2) ||
         !cJSON_AddStringToObject(root, "id", id) ||
         !cJSON_AddStringToObject(root, "created_utc", created) ||
         !cJSON_AddStringToObject(root, "direction", direction8) ||
         !cJSON_AddStringToObject(root, "model", model8) ||
         !cJSON_AddStringToObject(root, "source", source8) ||
         !cJSON_AddStringToObject(root, "result_markdown", result8)) goto done;
+    if (stats) {
+        cJSON *stats_json = cJSON_CreateObject();
+        if (!stats_json) goto done;
+        if (stats->has_usage &&
+            (!cJSON_AddNumberToObject(stats_json, "prompt_tokens",
+                                      (double)stats->prompt_tokens) ||
+             !cJSON_AddNumberToObject(stats_json, "completion_tokens",
+                                      (double)stats->completion_tokens) ||
+             !cJSON_AddNumberToObject(stats_json, "prompt_cache_hit_tokens",
+                                      (double)stats->prompt_cache_hit_tokens) ||
+             !cJSON_AddNumberToObject(stats_json, "prompt_cache_miss_tokens",
+                                      (double)stats->prompt_cache_miss_tokens))) {
+            cJSON_Delete(stats_json);
+            goto done;
+        }
+        if (stats->has_reasoning_tokens) {
+            if (!cJSON_AddNumberToObject(stats_json, "reasoning_tokens",
+                                         (double)stats->reasoning_tokens)) {
+                cJSON_Delete(stats_json);
+                goto done;
+            }
+        } else if (!cJSON_AddNullToObject(stats_json, "reasoning_tokens")) {
+            cJSON_Delete(stats_json);
+            goto done;
+        }
+        if (stats->has_first_output &&
+            !cJSON_AddNumberToObject(stats_json, "first_output_ms",
+                                     stats->first_output_ms)) {
+            cJSON_Delete(stats_json);
+            goto done;
+        }
+        if (stats->has_first_content &&
+            !cJSON_AddNumberToObject(stats_json, "first_content_ms",
+                                     stats->first_content_ms)) {
+            cJSON_Delete(stats_json);
+            goto done;
+        }
+        if (stats->has_finished &&
+            !cJSON_AddNumberToObject(stats_json, "finished_ms",
+                                     stats->finished_ms)) {
+            cJSON_Delete(stats_json);
+            goto done;
+        }
+        cJSON_AddItemToObject(root, "stats", stats_json);
+    }
     json = cJSON_PrintUnformatted(root);
     if (!json || strlen(json) > UINT32_MAX) goto done;
     if (_wfopen_s(&file, store->path, L"ab+") != 0) goto done;
@@ -255,6 +301,58 @@ static wchar_t *json_string_dup(const cJSON *root, const char *name) {
     return tt_wide_from_utf8(item->valuestring);
 }
 
+static bool json_number_value(const cJSON *object, const char *name,
+                              double *value) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsNumber(item)) return false;
+    *value = item->valuedouble;
+    return true;
+}
+
+static uint64_t json_uint64_value(const cJSON *object, const char *name) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0.0) return 0;
+    return (uint64_t)item->valuedouble;
+}
+
+static void parse_record_stats(const cJSON *root, TranslationStats *stats) {
+    cJSON *object = cJSON_GetObjectItemCaseSensitive(root, "stats");
+    cJSON *reasoning;
+    double value;
+    if (!cJSON_IsObject(object)) return;
+    memset(stats, 0, sizeof(*stats));
+    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(
+            object, "prompt_tokens")) &&
+        cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(
+            object, "completion_tokens"))) {
+        stats->has_usage = true;
+        stats->prompt_tokens = json_uint64_value(object, "prompt_tokens");
+        stats->completion_tokens =
+            json_uint64_value(object, "completion_tokens");
+        stats->prompt_cache_hit_tokens =
+            json_uint64_value(object, "prompt_cache_hit_tokens");
+        stats->prompt_cache_miss_tokens =
+            json_uint64_value(object, "prompt_cache_miss_tokens");
+    }
+    reasoning = cJSON_GetObjectItemCaseSensitive(object, "reasoning_tokens");
+    if (cJSON_IsNumber(reasoning) && reasoning->valuedouble >= 0.0) {
+        stats->has_reasoning_tokens = true;
+        stats->reasoning_tokens = (uint64_t)reasoning->valuedouble;
+    }
+    if (json_number_value(object, "first_output_ms", &value)) {
+        stats->has_first_output = true;
+        stats->first_output_ms = value;
+    }
+    if (json_number_value(object, "first_content_ms", &value)) {
+        stats->has_first_content = true;
+        stats->first_content_ms = value;
+    }
+    if (json_number_value(object, "finished_ms", &value)) {
+        stats->has_finished = true;
+        stats->finished_ms = value;
+    }
+}
+
 bool history_load_record(const HistoryStore *store, size_t index,
                          HistoryRecord *record) {
     FILE *file = NULL;
@@ -280,6 +378,7 @@ bool history_load_record(const HistoryStore *store, size_t index,
     record->model = json_string_dup(root, "model");
     record->source = json_string_dup(root, "source");
     record->result = json_string_dup(root, "result_markdown");
+    parse_record_stats(root, &record->stats);
     cJSON_Delete(root);
     if (!record->id || !record->source || !record->result) {
         history_record_free(record);
