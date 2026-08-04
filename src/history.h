@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include "stats.h"
+#include "translation.h"
 
 typedef struct HistoryIndexEntry {
     uint64_t offset;
@@ -24,6 +25,8 @@ typedef struct HistoryRecord {
     wchar_t *model;
     wchar_t *source;
     wchar_t *result;
+    bool has_mode;
+    TranslationMode mode;
     TranslationStats stats;
 } HistoryRecord;
 
@@ -39,7 +42,7 @@ void history_free(HistoryStore *store);
 bool history_reload(HistoryStore *store);
 bool history_append(HistoryStore *store, const wchar_t *direction,
                     const wchar_t *model, const wchar_t *source,
-                    const wchar_t *result,
+                    const wchar_t *result, TranslationMode mode,
                     const TranslationStats *stats);
 bool history_load_record(const HistoryStore *store, size_t index,
                          HistoryRecord *record);

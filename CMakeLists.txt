@@ -35,7 +35,8 @@ target_include_directories(cjson PUBLIC vendor/cjson)
 target_compile_definitions(cjson PRIVATE CJSON_HIDE_SYMBOLS)
 
 add_executable(tinta_translate WIN32
-    src/main.c src/config.c src/history.c src/llm.c src/util.c src/app.rc)
+    src/main.c src/config.c src/history.c src/llm.c src/translation.c
+    src/util.c src/app.rc)
 target_include_directories(tinta_translate PRIVATE src)
 target_compile_definitions(tinta_translate PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_link_libraries(tinta_translate PRIVATE
@@ -55,7 +56,7 @@ endif()
 if(TINTA_TRANSLATE_BUILD_TESTS)
     enable_testing()
     add_executable(tinta_translate_tests
-        tests/tests.c src/util.c src/history.c)
+        tests/tests.c src/util.c src/history.c src/translation.c)
     target_include_directories(tinta_translate_tests PRIVATE src)
     target_compile_definitions(tinta_translate_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
     target_link_libraries(tinta_translate_tests PRIVATE cjson shell32 ole32)
@@ -67,7 +68,8 @@ if(TINTA_TRANSLATE_BUILD_TESTS)
     add_test(NAME tinta_translate_tests COMMAND tinta_translate_tests)
 
     add_executable(tinta_translate_api_smoke
-        tests/api_smoke.c src/llm.c src/config.c src/util.c src/app.rc)
+        tests/api_smoke.c src/llm.c src/config.c src/translation.c
+        src/util.c src/app.rc)
     target_include_directories(tinta_translate_api_smoke PRIVATE src)
     target_compile_definitions(tinta_translate_api_smoke PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)

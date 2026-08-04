@@ -3,6 +3,7 @@
 
 #include "config.h"
 #include "stats.h"
+#include "translation.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -41,7 +42,8 @@ typedef struct LlmClient {
 void llm_init(LlmClient *client);
 void llm_destroy(LlmClient *client);
 bool llm_start(LlmClient *client, HWND notify_window,
-               const AppConfig *config, const wchar_t *input);
+               const AppConfig *config, TranslationMode mode,
+               const wchar_t *input);
 void llm_cancel(LlmClient *client);
 void llm_acknowledge(LlmClient *client);
 bool llm_is_running(const LlmClient *client);

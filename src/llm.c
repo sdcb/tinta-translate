@@ -15,8 +15,8 @@ typedef struct WorkerArgs {
     wchar_t *endpoint;
     wchar_t *model;
     wchar_t *api_key;
-    wchar_t *prompt;
     wchar_t *input;
+    TranslationMode mode;
 } WorkerArgs;
 
 typedef struct ByteBuffer {
@@ -80,7 +80,6 @@ static void free_worker_args(WorkerArgs *args) {
             (wcslen(args->api_key) + 1) * sizeof(wchar_t));
     }
     free(args->api_key);
-    free(args->prompt);
     free(args->input);
     free(args);
 }
@@ -105,9 +104,11 @@ static char *build_request_json(const WorkerArgs *args) {
     char *model = NULL;
     char *prompt = NULL;
     char *input = NULL;
+    wchar_t *prompt_wide = NULL;
     char *result = NULL;
     model = tt_utf8_from_wide(args->model);
-    prompt = tt_utf8_from_wide(args->prompt);
+    prompt_wide = translation_build_system_prompt(args->mode);
+    prompt = tt_utf8_from_wide(prompt_wide);
     input = tt_utf8_from_wide(args->input);
     if (!model || !prompt || !input) goto done;
     root = cJSON_CreateObject();
@@ -141,6 +142,7 @@ done:
     free(model);
     free(prompt);
     free(input);
+    free(prompt_wide);
     return result;
 }
 
@@ -559,7 +561,8 @@ void llm_destroy(LlmClient *client) {
 }
 
 bool llm_start(LlmClient *client, HWND notify_window,
-               const AppConfig *config, const wchar_t *input) {
+               const AppConfig *config, TranslationMode mode,
+               const wchar_t *input) {
     WorkerArgs *args;
     uintptr_t thread;
     if (!client || !notify_window || !config_is_complete(config) ||
@@ -579,10 +582,9 @@ bool llm_start(LlmClient *client, HWND notify_window,
     args->endpoint = tt_wcsdup(config->endpoint);
     args->model = tt_wcsdup(config->model);
     args->api_key = tt_wcsdup(config->api_key);
-    args->prompt = tt_wcsdup(config->prompt);
     args->input = tt_wcsdup(input);
-    if (!args->endpoint || !args->model || !args->api_key ||
-        !args->prompt || !args->input) {
+    args->mode = mode;
+    if (!args->endpoint || !args->model || !args->api_key || !args->input) {
         free_worker_args(args);
         goto failed;
     }

@@ -8,10 +8,7 @@ typedef struct AppConfig {
     wchar_t *endpoint;
     wchar_t *model;
     wchar_t *api_key;
-    wchar_t *prompt;
 } AppConfig;
-
-extern const wchar_t TT_DEFAULT_PROMPT[];
 
 void config_init(AppConfig *config);
 void config_free(AppConfig *config);

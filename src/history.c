@@ -187,13 +187,14 @@ static void make_id(char text[32]) {
 
 bool history_append(HistoryStore *store, const wchar_t *direction,
                     const wchar_t *model, const wchar_t *source,
-                    const wchar_t *result,
+                    const wchar_t *result, TranslationMode mode,
                     const TranslationStats *stats) {
     cJSON *root = NULL;
     char *direction8 = NULL;
     char *model8 = NULL;
     char *source8 = NULL;
     char *result8 = NULL;
+    char *mode8 = NULL;
     char *json = NULL;
     char id[32];
     char created[32];
@@ -206,15 +207,17 @@ bool history_append(HistoryStore *store, const wchar_t *direction,
     model8 = tt_utf8_from_wide(model);
     source8 = tt_utf8_from_wide(source);
     result8 = tt_utf8_from_wide(result);
-    if (!direction8 || !model8 || !source8 || !result8) goto done;
+    mode8 = tt_utf8_from_wide(translation_mode_key(mode));
+    if (!direction8 || !model8 || !source8 || !result8 || !mode8) goto done;
     make_id(id);
     format_utc_now(created);
     root = cJSON_CreateObject();
     if (!root ||
-        !cJSON_AddNumberToObject(root, "version", 2) ||
+        !cJSON_AddNumberToObject(root, "version", 3) ||
         !cJSON_AddStringToObject(root, "id", id) ||
         !cJSON_AddStringToObject(root, "created_utc", created) ||
         !cJSON_AddStringToObject(root, "direction", direction8) ||
+        !cJSON_AddStringToObject(root, "input_mode", mode8) ||
         !cJSON_AddStringToObject(root, "model", model8) ||
         !cJSON_AddStringToObject(root, "source", source8) ||
         !cJSON_AddStringToObject(root, "result_markdown", result8)) goto done;
@@ -292,6 +295,7 @@ done:
     free(model8);
     free(source8);
     free(result8);
+    free(mode8);
     return ok;
 }
 
@@ -378,6 +382,13 @@ bool history_load_record(const HistoryStore *store, size_t index,
     record->model = json_string_dup(root, "model");
     record->source = json_string_dup(root, "source");
     record->result = json_string_dup(root, "result_markdown");
+    {
+        wchar_t *mode = json_string_dup(root, "input_mode");
+        if (mode) {
+            record->has_mode = translation_mode_parse(mode, &record->mode);
+            free(mode);
+        }
+    }
     parse_record_stats(root, &record->stats);
     cJSON_Delete(root);
     if (!record->id || !record->source || !record->result) {

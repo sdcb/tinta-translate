@@ -24,6 +24,7 @@ int wmain(void) {
     size_t match_count = 0;
     FILE *file = NULL;
     TranslationStats stats;
+    wchar_t *prompt;
 
     url = tt_normalize_endpoint(L" https://api.deepseek.com/ ");
     CHECK(url && wcscmp(url, L"https://api.deepseek.com/chat/completions") == 0);
@@ -36,6 +37,30 @@ int wmain(void) {
     CHECK(tt_contains_han(L"hello 中文"));
     CHECK(!tt_contains_han(L"plain English"));
     CHECK(tt_wcs_contains_i(L"Hello World", L"world"));
+
+    CHECK(translation_detect_mode(L"你好") == TRANSLATION_ZH_TERM);
+    CHECK(translation_detect_mode(L"中华人民共和国") == TRANSLATION_ZH_TERM);
+    CHECK(translation_detect_mode(L"中华人民共和国万岁") == TRANSLATION_ZH_TEXT);
+    CHECK(translation_detect_mode(L"你好。") == TRANSLATION_ZH_TEXT);
+    CHECK(translation_detect_mode(L"take care") == TRANSLATION_EN_TERM);
+    CHECK(translation_detect_mode(L"as soon as") == TRANSLATION_EN_TERM);
+    CHECK(translation_detect_mode(L"I love this app") == TRANSLATION_EN_TEXT);
+    CHECK(translation_detect_mode(L"hello!") == TRANSLATION_EN_TEXT);
+    CHECK(translation_detect_mode(L"hello\nworld") == TRANSLATION_EN_TEXT);
+    CHECK(translation_detect_mode(L"API 中文") == TRANSLATION_ZH_TERM);
+    prompt = translation_build_system_prompt(TRANSLATION_ZH_TEXT);
+    CHECK(prompt && wcsstr(prompt, L"already classified") != NULL);
+    CHECK(wcsstr(prompt, L"Translate the Chinese sentence") != NULL);
+    free(prompt);
+    prompt = translation_build_system_prompt(TRANSLATION_ZH_TERM);
+    CHECK(prompt && wcsstr(prompt, L"Chinese word or short expression") != NULL);
+    free(prompt);
+    prompt = translation_build_system_prompt(TRANSLATION_EN_TERM);
+    CHECK(prompt && wcsstr(prompt, L"English word or short expression") != NULL);
+    free(prompt);
+    prompt = translation_build_system_prompt(TRANSLATION_EN_TEXT);
+    CHECK(prompt && wcsstr(prompt, L"Translate the English sentence") != NULL);
+    free(prompt);
 
     utf8 = tt_utf8_from_wide(L"翻译 café");
     CHECK(utf8);
@@ -64,7 +89,7 @@ int wmain(void) {
     DeleteFileW(history.path);
     CHECK(history_reload(&history));
     CHECK(history_append(&history, L"ZH→EN", L"test-model",
-                          L"你好", L"Hello", &stats));
+                          L"你好", L"Hello", TRANSLATION_ZH_TERM, &stats));
     CHECK(history.count == 1);
     CHECK(_wfopen_s(&file, history.path, L"rb") == 0);
     {
@@ -72,6 +97,7 @@ int wmain(void) {
         CHECK(fgets(persisted, sizeof(persisted), file) != NULL);
         CHECK(strstr(persisted, "\"first_output_ms\":250") != NULL);
         CHECK(strstr(persisted, "\"finished_ms\":1900") != NULL);
+        CHECK(strstr(persisted, "\"input_mode\":\"zh_term\"") != NULL);
         CHECK(strstr(persisted, "tokens_per_second") == NULL);
         CHECK(strstr(persisted, "generation_ms") == NULL);
         CHECK(strstr(persisted, "\"total_tokens\"") == NULL);
@@ -86,6 +112,7 @@ int wmain(void) {
     CHECK(record.stats.first_output_ms == 250.0);
     CHECK(record.stats.first_content_ms == 900.0);
     CHECK(record.stats.finished_ms == 1900.0);
+    CHECK(record.has_mode && record.mode == TRANSLATION_ZH_TERM);
     history_record_free(&record);
     CHECK(history_search(&history, L"hello", &matches, &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 0);
@@ -95,7 +122,7 @@ int wmain(void) {
     fclose(file);
     CHECK(history_reload(&history) && history.count == 1);
     CHECK(history_append(&history, L"EN→ZH", L"test-model",
-                          L"world", L"世界", NULL));
+                          L"world", L"世界", TRANSLATION_EN_TERM, NULL));
     CHECK(history_reload(&history) && history.count == 2);
     CHECK(history_delete(&history, 0));
     CHECK(history.count == 1);
@@ -103,6 +130,23 @@ int wmain(void) {
     CHECK(wcscmp(record.source, L"world") == 0);
     history_record_free(&record);
     CHECK(history_clear(&history) && history.count == 0);
+    CHECK(_wfopen_s(&file, history.path, L"wb") == 0);
+    {
+        static const char legacy[] =
+            "{\"version\":2,\"id\":\"legacy\",\"created_utc\":"
+            "\"2026-08-04 00:00:00Z\",\"direction\":\"EN\xE2\x86\x92ZH\","
+            "\"model\":\"legacy\",\"source\":\"hello\","
+            "\"result_markdown\":\"\xE4\xBD\xA0\xE5\xA5\xBD\"}\n";
+        CHECK(fwrite(legacy, 1, sizeof(legacy) - 1, file) ==
+              sizeof(legacy) - 1);
+    }
+    fclose(file);
+    file = NULL;
+    CHECK(history_reload(&history) && history.count == 1);
+    CHECK(history_load_record(&history, 0, &record));
+    CHECK(!record.has_mode);
+    CHECK(wcscmp(record.source, L"hello") == 0);
+    history_record_free(&record);
     DeleteFileW(history.path);
     history_free(&history);
     return 0;

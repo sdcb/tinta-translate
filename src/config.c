@@ -10,25 +10,6 @@
 
 static const wchar_t REGISTRY_PATH[] = L"Software\\Tinta\\Translate";
 
-const wchar_t TT_DEFAULT_PROMPT[] =
-    L"You are a precise English-Chinese translator. Classify the user's input "
-    L"and follow exactly one rule:\r\n"
-    L"1. A Chinese sentence or paragraph: output only its natural English "
-    L"translation. Preserve paragraphs, lists, emphasis, links, and other "
-    L"Markdown structure. Do not add a preface, notes, or commentary.\r\n"
-    L"2. An English sentence or paragraph: output only its natural Simplified "
-    L"Chinese translation, preserving Markdown structure. Do not add a preface, "
-    L"notes, or commentary.\r\n"
-    L"3. A Chinese word or short expression: return Markdown containing its "
-    L"common English translations with parts of speech, followed by exactly "
-    L"five natural English example sentences. Put the Simplified Chinese "
-    L"translation immediately below each example.\r\n"
-    L"4. An English word or short expression: return Markdown containing its "
-    L"common Simplified Chinese meanings with parts of speech, followed by "
-    L"exactly five natural English example sentences. Put the Simplified "
-    L"Chinese translation immediately below each example.\r\n"
-    L"Prefer common contemporary usage and concise Markdown.";
-
 static void replace_string(wchar_t **target, wchar_t *value) {
     free(*target);
     *target = value;
@@ -54,7 +35,6 @@ void config_free(AppConfig *config) {
                                            (wcslen(config->api_key) + 1) *
                                            sizeof(wchar_t));
     free(config->api_key);
-    free(config->prompt);
     memset(config, 0, sizeof(*config));
 }
 
@@ -114,15 +94,12 @@ bool config_load(AppConfig *config) {
     config_free(config);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REGISTRY_PATH, 0, KEY_READ, &key) !=
         ERROR_SUCCESS) {
-        config->prompt = tt_wcsdup(TT_DEFAULT_PROMPT);
         return false;
     }
     config->endpoint = read_registry_string(key, L"Endpoint");
     config->model = read_registry_string(key, L"Model");
     config->api_key = read_api_key(key);
-    config->prompt = read_registry_string(key, L"Prompt");
     RegCloseKey(key);
-    if (!config->prompt) config->prompt = tt_wcsdup(TT_DEFAULT_PROMPT);
     return config_is_complete(config);
 }
 
@@ -146,10 +123,6 @@ bool config_save(const AppConfig *config) {
         (const BYTE *)config->model,
         (DWORD)((wcslen(config->model) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
         goto done;
-    if (RegSetValueExW(key, L"Prompt", 0, REG_SZ,
-        (const BYTE *)config->prompt,
-        (DWORD)((wcslen(config->prompt) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
-        goto done;
     input.pbData = (BYTE *)config->api_key;
     input.cbData = (DWORD)((wcslen(config->api_key) + 1) * sizeof(wchar_t));
     if (!CryptProtectData(&input, L"Tinta Translate API key", NULL, NULL, NULL,
@@ -169,8 +142,7 @@ done:
 bool config_is_complete(const AppConfig *config) {
     return config && config->endpoint && config->endpoint[0] &&
            config->model && config->model[0] &&
-           config->api_key && config->api_key[0] &&
-           config->prompt && config->prompt[0];
+           config->api_key && config->api_key[0];
 }
 
 static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
@@ -186,8 +158,6 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
                             config->model ? config->model : L"");
             SetDlgItemTextW(dialog, IDC_APIKEY,
                             config->api_key ? config->api_key : L"");
-            SetDlgItemTextW(dialog, IDC_PROMPT,
-                            config->prompt ? config->prompt : TT_DEFAULT_PROMPT);
             return TRUE;
         case WM_COMMAND:
             switch (LOWORD(wparam)) {
@@ -197,9 +167,6 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
                             ? 0 : (WPARAM)L'\x25cf', 0);
                     InvalidateRect(GetDlgItem(dialog, IDC_APIKEY), NULL, TRUE);
                     return TRUE;
-                case IDC_RESET_PROMPT:
-                    SetDlgItemTextW(dialog, IDC_PROMPT, TT_DEFAULT_PROMPT);
-                    return TRUE;
                 case IDOK: {
                     wchar_t *endpoint = tt_get_window_text(
                         GetDlgItem(dialog, IDC_ENDPOINT));
@@ -207,21 +174,18 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
                         GetDlgItem(dialog, IDC_MODEL));
                     wchar_t *api_key = tt_get_window_text(
                         GetDlgItem(dialog, IDC_APIKEY));
-                    wchar_t *prompt = tt_get_window_text(
-                        GetDlgItem(dialog, IDC_PROMPT));
                     wchar_t *normalized;
-                    if (!endpoint || !model || !api_key || !prompt) goto invalid;
+                    if (!endpoint || !model || !api_key) goto invalid;
                     tt_trim_wide_in_place(endpoint);
                     tt_trim_wide_in_place(model);
                     tt_trim_wide_in_place(api_key);
-                    tt_trim_wide_in_place(prompt);
                     normalized = tt_normalize_endpoint(endpoint);
                     free(endpoint);
                     endpoint = normalized;
                     if (!endpoint || !endpoint[0] || !model[0] ||
-                        !api_key[0] || !prompt[0]) goto invalid;
+                        !api_key[0]) goto invalid;
                     {
-                        AppConfig candidate = {endpoint, model, api_key, prompt};
+                        AppConfig candidate = {endpoint, model, api_key};
                         if (!config_save(&candidate)) {
                             MessageBoxW(dialog, L"Could not save settings.",
                                         L"Tinta Translate", MB_OK | MB_ICONERROR);
@@ -231,7 +195,6 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
                     replace_string(&config->endpoint, endpoint);
                     replace_string(&config->model, model);
                     replace_secret(&config->api_key, api_key);
-                    replace_string(&config->prompt, prompt);
                     EndDialog(dialog, IDOK);
                     return TRUE;
 invalid:
@@ -245,7 +208,6 @@ keep_values:
                             (wcslen(api_key) + 1) * sizeof(wchar_t));
                     }
                     free(api_key);
-                    free(prompt);
                     return TRUE;
                 }
                 case IDCANCEL:

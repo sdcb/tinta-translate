@@ -9,6 +9,8 @@ renders the streamed Markdown response with the vendored Tinta Core control.
 - Chinese paragraphs to English and English paragraphs to Simplified Chinese.
 - Chinese or English word lookup with common meanings and five bilingual
   English usage examples.
+- Deterministic application-side selection of Chinese/English term/text
+  modes; task prompts are built into the executable.
 - Streaming SSE responses with a Stop action. Thinking-model reasoning is
   rendered live, then replaced when the final content stream begins.
 - Resizable history sidebar and input/output splitter.
@@ -41,6 +43,9 @@ dependency.
 On first launch, the application opens LLM Settings. The endpoint accepts
 either a service root such as https://api.example.com or a complete
 /chat/completions URL.
+
+Settings contain only the endpoint, model, and API key. Translation prompts
+are intentionally not configurable.
 
 Settings are stored under:
 

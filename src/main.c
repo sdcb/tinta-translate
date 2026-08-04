@@ -56,6 +56,7 @@ struct App {
     HistoryStore history;
     LlmClient llm;
     wchar_t *current_source;
+    TranslationMode current_mode;
     bool reasoning_started;
     bool content_started;
     double live_ttft_ms;
@@ -140,8 +141,11 @@ static void set_status_stats(App *app, const wchar_t *label,
 }
 
 static void set_live_phase_status(App *app, const wchar_t *phase) {
+    wchar_t phase_with_mode[80];
     wchar_t latency[160];
-    set_status(app, phase);
+    _snwprintf_s(phase_with_mode, _countof(phase_with_mode), _TRUNCATE,
+        L"%s · %s", phase, translation_mode_label(app->current_mode));
+    set_status(app, phase_with_mode);
     if (app->live_content_ms > 0.0) {
         _snwprintf_s(latency, _countof(latency), _TRUNCATE,
             L"TTFT %.2fs  Content %.2fs",
@@ -391,31 +395,46 @@ static void begin_translation(App *app) {
     cancel_search(app);
     free(app->current_source);
     app->current_source = source;
+    app->current_mode = translation_detect_mode(source);
     app->reasoning_started = false;
     app->content_started = false;
     app->live_ttft_ms = 0.0;
     app->live_content_ms = 0.0;
     SetWindowTextW(app->output, L"");
     if (!begin_markdown_stream(app) ||
-        !llm_start(&app->llm, app->window, &app->config, source)) {
+        !llm_start(&app->llm, app->window, &app->config,
+                   app->current_mode, source)) {
         SendMessageW(app->output, TMM_STREAM_CANCEL, 0, 0);
         set_status(app, L"Could not start translation.");
         return;
     }
     set_running_ui(app, true);
-    set_status(app, L"Translating...");
+    {
+        wchar_t status[80];
+        _snwprintf_s(status, _countof(status), _TRUNCATE,
+            L"Translating · %s", translation_mode_label(app->current_mode));
+        set_status(app, status);
+    }
 }
 
 static void restore_history(App *app, size_t index) {
     HistoryRecord record;
+    wchar_t label[96];
     if (!history_load_record(&app->history, index, &record)) {
         set_status(app, L"Could not load the selected history item.");
         return;
     }
     SetWindowTextW(app->input, record.source);
     SetWindowTextW(app->output, record.result);
-    set_status_stats(app,
-        record.created ? record.created : L"History item loaded",
+    if (record.has_mode) {
+        _snwprintf_s(label, _countof(label), _TRUNCATE,
+            L"History · %s", translation_mode_label(record.mode));
+    } else {
+        wcsncpy_s(label, _countof(label),
+            record.created ? record.created : L"History item loaded",
+            _TRUNCATE);
+    }
+    set_status_stats(app, label,
         record.stats.has_usage || record.stats.has_first_output
             ? &record.stats : NULL);
     history_record_free(&record);
@@ -753,16 +772,21 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 result = done->full_utf8
                     ? tt_wide_from_utf8(done->full_utf8) : tt_wcsdup(L"");
                 if (result && app->current_source) {
-                    const wchar_t *direction = tt_contains_han(app->current_source)
-                        ? L"ZH→EN" : L"EN→ZH";
+                    const wchar_t *direction =
+                        translation_mode_direction(app->current_mode);
+                    wchar_t status_label[96];
                     if (!history_append(&app->history, direction,
                                         app->config.model,
                                         app->current_source, result,
+                                        app->current_mode,
                                         &done->stats)) {
                         set_status(app, L"Translated, but history could not be saved.");
                     } else {
                         begin_search(app);
-                        set_status_stats(app, L"Translation complete.",
+                        _snwprintf_s(status_label, _countof(status_label),
+                            _TRUNCATE, L"Complete · %s",
+                            translation_mode_label(app->current_mode));
+                        set_status_stats(app, status_label,
                                          &done->stats);
                     }
                 }
