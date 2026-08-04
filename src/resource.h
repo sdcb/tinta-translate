@@ -3,6 +3,7 @@
 
 #define IDD_SETTINGS 101
 #define IDR_MANIFEST 1
+#define IDI_TINTA_TRANSLATE 2
 
 #define IDC_ENDPOINT 1001
 #define IDC_MODEL 1002

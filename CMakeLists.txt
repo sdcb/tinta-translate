@@ -37,6 +37,9 @@ target_compile_definitions(cjson PRIVATE CJSON_HIDE_SYMBOLS)
 add_executable(tinta_translate WIN32
     src/main.c src/config.c src/history.c src/llm.c src/translation.c
     src/util.c src/app.rc)
+set_source_files_properties(src/app.rc PROPERTIES
+    OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/AppIcon.ico")
 target_include_directories(tinta_translate PRIVATE src)
 target_compile_definitions(tinta_translate PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_link_libraries(tinta_translate PRIVATE

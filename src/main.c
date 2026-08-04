@@ -944,7 +944,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     window_class.lpfnWndProc = window_proc;
     window_class.hInstance = instance;
     window_class.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    window_class.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    window_class.hIcon = LoadIconW(instance,
+                                   MAKEINTRESOURCEW(IDI_TINTA_TRANSLATE));
+    window_class.hIconSm = LoadIconW(instance,
+                                     MAKEINTRESOURCEW(IDI_TINTA_TRANSLATE));
     window_class.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     window_class.lpszClassName = L"TintaTranslateMainWindow";
     if (!RegisterClassExW(&window_class)) {
