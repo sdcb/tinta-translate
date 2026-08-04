@@ -71,16 +71,16 @@ jobs:
       matrix:
         architecture:
           - name: mingw-x64
-            mingw_root: C:\mingw64
+            mingw_root: C:/mingw64
           - name: mingw-x86
-            mingw_root: C:\mingw32
+            mingw_root: C:/mingw32
     steps:
       - uses: actions/checkout@v7
 
       - name: Configure
         run: |
           $mingw = "${{ matrix.architecture.mingw_root }}"
-          $env:Path = "$mingw\bin;$env:Path"
+          $env:Path = "$mingw/bin;$env:Path"
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=MinSizeRel `
             -DCMAKE_C_COMPILER="$mingw/bin/gcc.exe" `
@@ -95,19 +95,19 @@ jobs:
       - name: Build
         run: |
           $mingw = "${{ matrix.architecture.mingw_root }}"
-          $env:Path = "$mingw\bin;$env:Path"
+          $env:Path = "$mingw/bin;$env:Path"
           cmake --build build --parallel
 
       - name: Test
         run: |
           $mingw = "${{ matrix.architecture.mingw_root }}"
-          $env:Path = "$mingw\bin;$env:Path"
+          $env:Path = "$mingw/bin;$env:Path"
           ctest --test-dir build --output-on-failure
 
       - name: Package
         run: |
           $mingw = "${{ matrix.architecture.mingw_root }}"
-          $env:Path = "$mingw\bin;$env:Path"
+          $env:Path = "$mingw/bin;$env:Path"
           cmake --install build --prefix package
 
       - name: Upload package
