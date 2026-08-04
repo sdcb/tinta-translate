@@ -341,7 +341,7 @@ static void layout_controls(App *app) {
 }
 
 static void set_running_ui(App *app, bool running) {
-    SetWindowTextW(app->translate_button, running ? L"S&top" : L"&Translate");
+    SetWindowTextW(app->translate_button, running ? L"&Stop" : L"&Send");
     EnableWindow(app->settings_button, !running);
     EnableWindow(app->history_list, !running);
     EnableWindow(app->delete_button, !running);
@@ -532,10 +532,10 @@ static bool create_controls(App *app) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL |
         ES_WANTRETURN | WS_VSCROLL, 0, 0, 1, 1,
         app->window, (HMENU)IDC_INPUT, NULL, NULL);
-    app->translate_button = CreateWindowW(L"BUTTON", L"&Translate",
+    app->translate_button = CreateWindowW(L"BUTTON", L"&Send",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
         0, 0, 1, 1, app->window, (HMENU)IDC_TRANSLATE, NULL, NULL);
-    app->settings_button = CreateWindowW(L"BUTTON", L"&Settings",
+    app->settings_button = CreateWindowW(L"BUTTON", L"Settin&gs",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
         app->window, (HMENU)IDC_SETTINGS, NULL, NULL);
     app->output = CreateWindowExW(WS_EX_CLIENTEDGE,
