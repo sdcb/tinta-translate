@@ -3,7 +3,6 @@
 #include "cJSON.h"
 #include "util.h"
 
-#include <process.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -342,7 +341,7 @@ static void close_active_request(LlmClient *client, HINTERNET request) {
     LeaveCriticalSection(&client->lock);
 }
 
-static unsigned __stdcall worker_main(void *parameter) {
+static DWORD WINAPI worker_main(void *parameter) {
     WorkerArgs *args = (WorkerArgs *)parameter;
     LlmClient *client = args->client;
     HINTERNET session = NULL;
@@ -564,7 +563,7 @@ bool llm_start(LlmClient *client, HWND notify_window,
                const AppConfig *config, TranslationMode mode,
                const wchar_t *input) {
     WorkerArgs *args;
-    uintptr_t thread;
+    HANDLE thread;
     if (!client || !notify_window || !config_is_complete(config) ||
         !input || !input[0]) return false;
     if (InterlockedCompareExchange(&client->running, 0, 0) != 0) return false;
@@ -588,12 +587,12 @@ bool llm_start(LlmClient *client, HWND notify_window,
         free_worker_args(args);
         goto failed;
     }
-    thread = _beginthreadex(NULL, 0, worker_main, args, 0, NULL);
+    thread = CreateThread(NULL, 0, worker_main, args, 0, NULL);
     if (!thread) {
         free_worker_args(args);
         goto failed;
     }
-    client->thread = (HANDLE)thread;
+    client->thread = thread;
     return true;
 failed:
     CloseHandle(client->cancel_event);

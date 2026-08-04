@@ -6,7 +6,6 @@
 #include "util.h"
 
 #include <commctrl.h>
-#include <process.h>
 #include <shellapi.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -188,7 +187,7 @@ static void cancel_search(App *app) {
     }
 }
 
-static unsigned __stdcall search_worker(void *parameter) {
+static DWORD WINAPI search_worker(void *parameter) {
     SearchArgs *args = (SearchArgs *)parameter;
     SearchResult *result = (SearchResult *)calloc(1, sizeof(*result));
     if (result) {
@@ -213,7 +212,7 @@ static unsigned __stdcall search_worker(void *parameter) {
 static void begin_search(App *app) {
     wchar_t *query = tt_get_window_text(app->search);
     SearchArgs *args;
-    uintptr_t thread;
+    HANDLE thread;
     if (!query) return;
     tt_trim_wide_in_place(query);
     cancel_search(app);
@@ -241,7 +240,7 @@ static void begin_search(App *app) {
     args->generation = app->search_generation;
     args->query = query;
     set_status(app, L"Searching history...");
-    thread = _beginthreadex(NULL, 0, search_worker, args, 0, NULL);
+    thread = CreateThread(NULL, 0, search_worker, args, 0, NULL);
     if (!thread) {
         free(args->query);
         free(args);
@@ -250,7 +249,7 @@ static void begin_search(App *app) {
         set_status(app, L"Could not start history search.");
         return;
     }
-    app->search_thread = (HANDLE)thread;
+    app->search_thread = thread;
 }
 
 static void layout_controls(App *app) {
