@@ -40,6 +40,11 @@ static bool is_han(wchar_t value) {
            (c >= 0xF900 && c <= 0xFAFF);
 }
 
+static bool is_ascii_letter(wchar_t value) {
+    return (value >= L'A' && value <= L'Z') ||
+           (value >= L'a' && value <= L'z');
+}
+
 static bool has_text_punctuation(const wchar_t *input) {
     static const wchar_t punctuation[] = L"\r\n.!?。！？,，;；:：";
     for (; input && *input; ++input) {
@@ -72,14 +77,19 @@ static size_t whitespace_word_count(const wchar_t *input) {
 
 TranslationMode translation_detect_mode(const wchar_t *input) {
     const wchar_t *cursor;
+    size_t han_count = 0;
+    size_t latin_count = 0;
     bool chinese = false;
     bool text;
     for (cursor = input; cursor && *cursor; ++cursor) {
         if (is_han(*cursor)) {
-            chinese = true;
-            break;
+            ++han_count;
+        } else if (is_ascii_letter(*cursor)) {
+            ++latin_count;
         }
     }
+    chinese = han_count > 0 &&
+              (latin_count == 0 || han_count * 2 >= latin_count);
     text = has_text_punctuation(input);
     if (chinese) {
         if (!text && nonspace_count(input) <= 8) return TRANSLATION_ZH_TERM;
