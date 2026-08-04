@@ -44,7 +44,7 @@ target_link_libraries(tinta_translate PRIVATE
 
 if(MSVC)
     set_property(TARGET tinta_core cjson tinta_translate PROPERTY
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     target_compile_options(tinta_core PRIVATE /utf-8 /W4 /WX)
     target_compile_options(cjson PRIVATE /utf-8 /W3)
     target_compile_options(tinta_translate PRIVATE /utf-8 /W4 /WX)
@@ -52,6 +52,9 @@ if(MSVC)
     set_source_files_properties(${TINTA_CORE_DIR}/vendor/md4c/src/md4c.c
         PROPERTIES COMPILE_OPTIONS /W0)
 endif()
+
+install(TARGETS tinta_translate RUNTIME DESTINATION .)
+install(FILES README.md THIRD_PARTY_NOTICES.md DESTINATION .)
 
 if(TINTA_TRANSLATE_BUILD_TESTS)
     enable_testing()
@@ -62,7 +65,7 @@ if(TINTA_TRANSLATE_BUILD_TESTS)
     target_link_libraries(tinta_translate_tests PRIVATE cjson shell32 ole32)
     if(MSVC)
         set_property(TARGET tinta_translate_tests PROPERTY
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
         target_compile_options(tinta_translate_tests PRIVATE /utf-8 /W4 /WX)
     endif()
     add_test(NAME tinta_translate_tests COMMAND tinta_translate_tests)
@@ -77,7 +80,7 @@ if(TINTA_TRANSLATE_BUILD_TESTS)
         cjson winhttp crypt32 comctl32)
     if(MSVC)
         set_property(TARGET tinta_translate_api_smoke PROPERTY
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
         target_compile_options(tinta_translate_api_smoke PRIVATE /utf-8 /W4 /WX)
         target_link_options(tinta_translate_api_smoke PRIVATE /MANIFEST:NO)
     endif()

@@ -1,0 +1,58 @@
+name: build
+
+on:
+  push:
+    paths:
+      - .github/workflows/build.yml
+      - CMakeLists.txt
+      - README.md
+      - THIRD_PARTY_NOTICES.md
+      - src/**
+      - tests/**
+      - vendor/**
+  pull_request:
+    paths:
+      - .github/workflows/build.yml
+      - CMakeLists.txt
+      - README.md
+      - THIRD_PARTY_NOTICES.md
+      - src/**
+      - tests/**
+      - vendor/**
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture:
+          - name: win-x64
+            platform: x64
+            run_tests: true
+          - name: win-x86
+            platform: Win32
+            run_tests: true
+          - name: win-arm64
+            platform: ARM64
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G "Visual Studio 18 2026"
+          -A ${{ matrix.architecture.platform }}
+          -DTINTA_TRANSLATE_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        if: matrix.architecture.run_tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package
+        run: cmake --install build --config Release --prefix package
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: tinta-translate-${{ matrix.architecture.name }}
+          path: package
+          if-no-files-found: error

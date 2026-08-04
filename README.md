@@ -1,6 +1,6 @@
 # Tinta Translate
 
-Tinta Translate is a native x64 Windows application written in C11. It sends
+Tinta Translate is a native Windows application written in C11. It sends
 English or Chinese input to an OpenAI-compatible chat-completions endpoint and
 renders the streamed Markdown response with the vendored Tinta Core control.
 
@@ -35,8 +35,9 @@ The standalone executable is:
 
     build\Release\tinta_translate.exe
 
-The Release target uses the static MSVC runtime and has no non-system DLL
-dependency.
+Release builds use the dynamic MSVC runtime (`/MD`) and are produced for x64,
+x86, and ARM64 by GitHub Actions. A current Microsoft Visual C++ Redistributable
+must be installed on the target system.
 
 ## Configuration and storage
 
