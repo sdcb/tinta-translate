@@ -6,9 +6,12 @@
 #define ID2D1Factory TintaMingwID2D1Factory
 #define ID2D1HwndRenderTarget TintaMingwID2D1HwndRenderTarget
 #define ID2D1SolidColorBrush TintaMingwID2D1SolidColorBrush
+#define ID2D1StrokeStyle TintaMingwID2D1StrokeStyle
 #define ID2D1Bitmap TintaMingwID2D1Bitmap
 #define ID2D1PathGeometry TintaMingwID2D1PathGeometry
 #define ID2D1GeometrySink TintaMingwID2D1GeometrySink
+#define ID2D1DeviceContext5 TintaMingwID2D1DeviceContext5
+#define ID2D1SvgDocument TintaMingwID2D1SvgDocument
 #endif
 
 #define D2D_USE_C_DEFINITIONS
@@ -18,16 +21,22 @@
 #undef ID2D1Factory
 #undef ID2D1HwndRenderTarget
 #undef ID2D1SolidColorBrush
+#undef ID2D1StrokeStyle
 #undef ID2D1Bitmap
 #undef ID2D1PathGeometry
 #undef ID2D1GeometrySink
+#undef ID2D1DeviceContext5
+#undef ID2D1SvgDocument
 
 typedef struct ID2D1Factory ID2D1Factory;
 typedef struct ID2D1HwndRenderTarget ID2D1HwndRenderTarget;
 typedef struct ID2D1SolidColorBrush ID2D1SolidColorBrush;
+typedef struct ID2D1StrokeStyle ID2D1StrokeStyle;
 typedef struct ID2D1Bitmap ID2D1Bitmap;
 typedef struct ID2D1PathGeometry ID2D1PathGeometry;
 typedef struct ID2D1GeometrySink ID2D1GeometrySink;
+typedef struct ID2D1DeviceContext5 ID2D1DeviceContext5;
+typedef struct ID2D1SvgDocument ID2D1SvgDocument;
 
 /* MinGW's d2d1.h replaces this shared COM macro without restoring it. */
 #undef DECLARE_INTERFACE
@@ -147,6 +156,8 @@ typedef struct IDWriteFontFallback IDWriteFontFallback;
 typedef struct IDWriteFontFallbackBuilder IDWriteFontFallbackBuilder;
 typedef struct IDWriteRenderingParams IDWriteRenderingParams;
 typedef struct IDWriteTextLayout2 IDWriteTextLayout2;
+typedef struct ID2D1DeviceContext5 ID2D1DeviceContext5;
+typedef struct ID2D1SvgDocument ID2D1SvgDocument;
 typedef void (STDMETHODCALLTYPE *TintaComMethod)(void);
 
 typedef struct TintaIUnknownVtbl {
@@ -188,7 +199,10 @@ typedef struct TintaIDWriteTextFormatVtbl {
     HRESULT (STDMETHODCALLTYPE *SetTextAlignment)(IDWriteTextFormat *, TintaDWriteTextAlignment);
     HRESULT (STDMETHODCALLTYPE *SetParagraphAlignment)(IDWriteTextFormat *, TintaDWriteParagraphAlignment);
     HRESULT (STDMETHODCALLTYPE *SetWordWrapping)(IDWriteTextFormat *, TintaDWriteWordWrapping);
-    TintaComMethod unused_before_font_size[19];
+    TintaComMethod unused_before_font_weight[16];
+    TintaDWriteFontWeight (STDMETHODCALLTYPE *GetFontWeight)(IDWriteTextFormat *);
+    TintaDWriteFontStyle (STDMETHODCALLTYPE *GetFontStyle)(IDWriteTextFormat *);
+    TintaComMethod GetFontStretch;
     FLOAT (STDMETHODCALLTYPE *GetFontSize)(IDWriteTextFormat *);
 } TintaIDWriteTextFormatVtbl;
 
@@ -203,7 +217,10 @@ typedef struct TintaIDWriteTextLayoutVtbl {
     HRESULT (STDMETHODCALLTYPE *SetTextAlignment)(IDWriteTextLayout *, TintaDWriteTextAlignment);
     HRESULT (STDMETHODCALLTYPE *SetParagraphAlignment)(IDWriteTextLayout *, TintaDWriteParagraphAlignment);
     HRESULT (STDMETHODCALLTYPE *SetWordWrapping)(IDWriteTextLayout *, TintaDWriteWordWrapping);
-    TintaComMethod unused_format_before_font_size[19];
+    TintaComMethod unused_format_before_font_weight[16];
+    TintaDWriteFontWeight (STDMETHODCALLTYPE *GetFontWeight)(IDWriteTextLayout *);
+    TintaDWriteFontStyle (STDMETHODCALLTYPE *GetFontStyle)(IDWriteTextLayout *);
+    TintaComMethod GetFontStretch;
     FLOAT (STDMETHODCALLTYPE *GetFontSize)(IDWriteTextLayout *);
     TintaComMethod unused_format_tail[2];
     TintaComMethod unused_layout_before_metrics[32];
@@ -296,7 +313,10 @@ typedef struct TintaID2D1FactoryVtbl {
     ULONG (STDMETHODCALLTYPE *Release)(ID2D1Factory *);
     TintaComMethod unused_before_path_geometry[7];
     HRESULT (STDMETHODCALLTYPE *CreatePathGeometry)(ID2D1Factory *, ID2D1PathGeometry **);
-    TintaComMethod unused_before_hwnd_target[3];
+    HRESULT (STDMETHODCALLTYPE *CreateStrokeStyle)(
+        ID2D1Factory *, const D2D1_STROKE_STYLE_PROPERTIES *,
+        const FLOAT *, UINT, ID2D1StrokeStyle **);
+    TintaComMethod unused_before_hwnd_target[2];
     HRESULT (STDMETHODCALLTYPE *CreateHwndRenderTarget)(
         ID2D1Factory *, const D2D1_RENDER_TARGET_PROPERTIES *,
         const D2D1_HWND_RENDER_TARGET_PROPERTIES *, ID2D1HwndRenderTarget **);
@@ -352,7 +372,12 @@ typedef struct TintaID2D1HwndRenderTargetVtbl {
     void (STDMETHODCALLTYPE *DrawTextLayout)(ID2D1HwndRenderTarget *, D2D1_POINT_2F,
                                              IDWriteTextLayout *, ID2D1Brush *,
                                              D2D1_DRAW_TEXT_OPTIONS);
-    TintaComMethod unused_before_text_antialias[5];
+    TintaComMethod draw_glyph_run;
+    void (STDMETHODCALLTYPE *SetTransform)(ID2D1HwndRenderTarget *,
+                                           const D2D1_MATRIX_3X2_F *);
+    void (STDMETHODCALLTYPE *GetTransform)(ID2D1HwndRenderTarget *,
+                                           D2D1_MATRIX_3X2_F *);
+    TintaComMethod antialias_mode[2];
     void (STDMETHODCALLTYPE *SetTextAntialiasMode)(ID2D1HwndRenderTarget *,
                                                    D2D1_TEXT_ANTIALIAS_MODE);
     TintaComMethod get_text_antialias_mode;
@@ -387,6 +412,16 @@ struct ID2D1SolidColorBrush {
     const TintaID2D1SolidColorBrushVtbl *lpVtbl;
 };
 
+typedef struct TintaID2D1StrokeStyleVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ID2D1StrokeStyle *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ID2D1StrokeStyle *);
+    ULONG (STDMETHODCALLTYPE *Release)(ID2D1StrokeStyle *);
+} TintaID2D1StrokeStyleVtbl;
+
+struct ID2D1StrokeStyle {
+    const TintaID2D1StrokeStyleVtbl *lpVtbl;
+};
+
 typedef struct TintaID2D1BitmapVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(ID2D1Bitmap *, REFIID, void **);
     ULONG (STDMETHODCALLTYPE *AddRef)(ID2D1Bitmap *);
@@ -418,13 +453,41 @@ typedef struct TintaID2D1GeometrySinkVtbl {
     void (STDMETHODCALLTYPE *BeginFigure)(ID2D1GeometrySink *, D2D1_POINT_2F,
                                           D2D1_FIGURE_BEGIN);
     void (STDMETHODCALLTYPE *AddLines)(ID2D1GeometrySink *, const D2D1_POINT_2F *, UINT);
-    TintaComMethod add_beziers;
+    void (STDMETHODCALLTYPE *AddBeziers)(ID2D1GeometrySink *,
+                                         const D2D1_BEZIER_SEGMENT *, UINT);
     void (STDMETHODCALLTYPE *EndFigure)(ID2D1GeometrySink *, D2D1_FIGURE_END);
     HRESULT (STDMETHODCALLTYPE *Close)(ID2D1GeometrySink *);
 } TintaID2D1GeometrySinkVtbl;
 
 struct ID2D1GeometrySink {
     const TintaID2D1GeometrySinkVtbl *lpVtbl;
+};
+
+typedef struct TintaID2D1DeviceContext5Vtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ID2D1DeviceContext5 *, REFIID,
+                                                void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ID2D1DeviceContext5 *);
+    ULONG (STDMETHODCALLTYPE *Release)(ID2D1DeviceContext5 *);
+    TintaComMethod inherited_methods[112];
+    HRESULT (STDMETHODCALLTYPE *CreateSvgDocument)(
+        ID2D1DeviceContext5 *, IStream *, D2D1_SIZE_F, ID2D1SvgDocument **);
+    void (STDMETHODCALLTYPE *DrawSvgDocument)(ID2D1DeviceContext5 *,
+                                              ID2D1SvgDocument *);
+} TintaID2D1DeviceContext5Vtbl;
+
+struct ID2D1DeviceContext5 {
+    const TintaID2D1DeviceContext5Vtbl *lpVtbl;
+};
+
+typedef struct TintaID2D1SvgDocumentVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ID2D1SvgDocument *, REFIID,
+                                                void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(ID2D1SvgDocument *);
+    ULONG (STDMETHODCALLTYPE *Release)(ID2D1SvgDocument *);
+} TintaID2D1SvgDocumentVtbl;
+
+struct ID2D1SvgDocument {
+    const TintaID2D1SvgDocumentVtbl *lpVtbl;
 };
 
 static const IID TINTA_IID_IDWRITE_FACTORY = {
@@ -441,6 +504,10 @@ static const IID TINTA_IID_IDWRITE_TEXT_LAYOUT2 = {
 
 static const IID TINTA_IID_ID2D1_DEVICE_CONTEXT = {
     0xe8f7fe7a, 0x191c, 0x466d, {0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98}
+};
+
+static const IID TINTA_IID_ID2D1_DEVICE_CONTEXT5 = {
+    0x7836d248, 0x68cc, 0x4df6, {0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7}
 };
 
 #ifdef __cplusplus

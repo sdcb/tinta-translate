@@ -76,7 +76,7 @@ request.
 
 ## Vendored code
 
-- Tinta Core revision b1138be382d3e43ddb94c400a2d3d6486d116008,
+- Tinta Core revision a9faba491c153d69daa456a133f844a923e481a1,
   trimmed to the Markdown, streaming, theme, and Win32 rendering components.
 - MD4C files required by Tinta Core.
 - cJSON 1.7.19, limited to cJSON.c and cJSON.h.

@@ -20,6 +20,7 @@ extern "C" {
 
 #define TINTA_TIMER_NOTIFICATION 3
 #define TINTA_TIMER_STREAM 6
+#define TINTA_TIMER_BLOCK_ANIMATION 7
 #define TINTA_WM_LAYOUT_CHUNK (WM_APP + 1)
 #define TINTA_WM_IMAGE_READY (WM_APP + 2)
 #define TINTA_WM_UIA_INVOKE (WM_APP + 3)
@@ -72,6 +73,7 @@ typedef struct TintaTextRun {
     char *url;
     bool underline;
     bool strikethrough;
+    size_t horizontal_region;
 } TintaTextRun;
 
 typedef enum TintaDrawShape {
@@ -91,6 +93,8 @@ typedef struct TintaDrawRect {
     bool outline;
     float stroke;
     TintaDrawShape shape;
+    unsigned char layer;
+    size_t horizontal_region;
 } TintaDrawRect;
 
 typedef struct TintaDrawLine {
@@ -100,18 +104,103 @@ typedef struct TintaDrawLine {
     float stroke;
     float opacity;
     bool dashed;
+    unsigned char layer;
+    size_t horizontal_region;
 } TintaDrawLine;
+
+typedef struct TintaDrawPath {
+    size_t point_offset;
+    size_t point_count;
+    uint32_t color;
+    float stroke;
+    float opacity;
+    bool dashed;
+    unsigned char layer;
+    size_t horizontal_region;
+} TintaDrawPath;
 
 typedef struct TintaDrawBitmap {
     size_t resource_index;
     RECT rect;
 } TintaDrawBitmap;
 
+typedef struct TintaDrawSvg {
+    size_t resource_index;
+    RECT rect;
+    size_t horizontal_region;
+} TintaDrawSvg;
+
 typedef struct TintaCodeBlock {
     RECT rect;
     wchar_t *text;
     wchar_t *language;
+    size_t horizontal_region;
+    size_t collapse_state;
+    float expansion;
 } TintaCodeBlock;
+
+typedef struct TintaMermaidBlock {
+    RECT rect;
+    wchar_t *text;
+    size_t horizontal_region;
+    size_t collapse_state;
+    float expansion;
+} TintaMermaidBlock;
+
+typedef struct TintaSvgBlock {
+    RECT rect;
+    size_t resource_index;
+    size_t horizontal_region;
+    size_t collapse_state;
+    float expansion;
+} TintaSvgBlock;
+
+typedef struct TintaDetailsBlock {
+    RECT summary_rect;
+    RECT body_rect;
+    size_t summary_region;
+    size_t horizontal_region;
+    size_t collapse_state;
+    float expansion;
+} TintaDetailsBlock;
+
+typedef enum TintaHorizontalRegionKind {
+    TINTA_HORIZONTAL_CODE,
+    TINTA_HORIZONTAL_MERMAID,
+    TINTA_HORIZONTAL_SVG,
+    TINTA_HORIZONTAL_DETAILS
+} TintaHorizontalRegionKind;
+
+typedef struct TintaHorizontalRegion {
+    TintaHorizontalRegionKind kind;
+    size_t source_offset;
+    size_t ordinal;
+    RECT viewport;
+    float content_left;
+    float content_right;
+    float scroll_x;
+    float scale_factor;
+    size_t collapse_state;
+    size_t parent_region;
+    float expansion;
+    bool overflow;
+} TintaHorizontalRegion;
+
+typedef struct TintaHorizontalScrollState {
+    TintaHorizontalRegionKind kind;
+    size_t source_offset;
+    size_t ordinal;
+    float scroll_dip;
+} TintaHorizontalScrollState;
+
+typedef struct TintaBlockCollapseState {
+    TintaHorizontalRegionKind kind;
+    size_t source_offset;
+    size_t ordinal;
+    float progress;
+    float target;
+    bool animating;
+} TintaBlockCollapseState;
 
 typedef struct TintaHeading {
     wchar_t *text;
@@ -129,6 +218,14 @@ typedef struct TintaImageResource {
     ID2D1Bitmap *bitmap;
     UINT width;
     UINT height;
+    char *svg_source;
+    size_t svg_source_length;
+    ID2D1SvgDocument *svg_document;
+    float svg_width;
+    float svg_height;
+    HRESULT svg_error;
+    bool svg;
+    bool svg_error_notified;
     bool remote;
     int state;
 } TintaImageResource;
@@ -197,21 +294,38 @@ struct TintaApp {
     float scroll_x;
     float content_height;
     float content_width;
+    float page_margin_left;
+    float page_margin_top;
+    float page_margin_right;
+    float page_margin_bottom;
     int theme_index;
     const TintaTheme *theme;
 
     ID2D1Factory *d2d_factory;
     ID2D1HwndRenderTarget *render_target;
     ID2D1HwndRenderTarget *device_context;
+    ID2D1DeviceContext5 *svg_context;
     ID2D1SolidColorBrush *brush;
+    ID2D1StrokeStyle *dashed_stroke;
     IDWriteFactory *dwrite_factory;
     IDWriteFontFallback *font_fallback;
     IWICImagingFactory *wic_factory;
     IDWriteTextFormat *body_format;
     IDWriteTextFormat *bold_format;
     IDWriteTextFormat *italic_format;
+    IDWriteTextFormat *bold_italic_format;
     IDWriteTextFormat *small_format;
+    IDWriteTextFormat *small_bold_format;
+    IDWriteTextFormat *small_italic_format;
+    IDWriteTextFormat *small_bold_italic_format;
+    IDWriteTextFormat *small_code_format;
+    IDWriteTextFormat *small_code_bold_format;
+    IDWriteTextFormat *small_code_italic_format;
+    IDWriteTextFormat *small_code_bold_italic_format;
     IDWriteTextFormat *code_format;
+    IDWriteTextFormat *code_bold_format;
+    IDWriteTextFormat *code_italic_format;
+    IDWriteTextFormat *code_bold_italic_format;
     IDWriteTextFormat *heading_formats[6];
     IDWriteTextFormat *ui_format;
     IDWriteTextFormat *chrome_format;
@@ -228,8 +342,19 @@ struct TintaApp {
     TintaVec text_runs;
     TintaVec rects;
     TintaVec lines;
+    TintaVec paths;
+    TintaVec path_points;
     TintaVec bitmaps;
+    TintaVec svgs;
     TintaVec code_blocks;
+    TintaVec mermaid_blocks;
+    TintaVec svg_blocks;
+    TintaVec details_blocks;
+    TintaVec horizontal_regions;
+    TintaVec horizontal_scroll_states;
+    TintaVec block_collapse_states;
+    size_t active_horizontal_region;
+    ULONGLONG block_animation_tick;
     TintaVec headings;
     TintaVec scroll_anchors;
     bool scroll_anchor_pending;
@@ -251,6 +376,7 @@ struct TintaApp {
     TintaResourceErrorFn resource_error;
     void *resource_context;
     size_t max_ast_nodes;
+    size_t max_document_bytes;
     size_t max_ast_depth;
     size_t max_mermaid_nodes;
     size_t max_mermaid_edges;
@@ -260,9 +386,14 @@ struct TintaApp {
     size_t max_concurrent_downloads;
     void *uia_provider;
     int hovered_code_block;
+    int hovered_mermaid_block;
+    int hovered_svg_block;
     bool tracking_mouse;
+    bool document_copy_button_enabled;
     TintaNoticeKind notice_kind;
     int notice_code_block;
+    int notice_mermaid_block;
+    int notice_svg_block;
 
     bool selecting;
     size_t selection_anchor;
@@ -277,6 +408,10 @@ struct TintaApp {
     bool h_scrollbar_dragging;
     float h_scrollbar_drag_start_x;
     float h_scrollbar_drag_start_scroll;
+    int hovered_horizontal_region;
+    int dragging_horizontal_region;
+    float horizontal_region_drag_start_x;
+    float horizontal_region_drag_start_scroll;
 
     size_t parse_time_us;
     size_t ast_node_count;
@@ -336,12 +471,32 @@ bool tinta_scrollbar_update_hover(TintaApp *app, int x, int y);
 bool tinta_scrollbar_begin_drag(TintaApp *app, int x, int y);
 bool tinta_scrollbar_drag(TintaApp *app, int x, int y);
 bool tinta_scrollbar_end_drag(TintaApp *app, int x, int y);
+bool tinta_horizontal_region_scroll_at(TintaApp *app, int x, int y,
+                                       float amount);
+bool tinta_horizontal_region_scroll_run_into_view(TintaApp *app,
+                                                   const TintaTextRun *run);
+void tinta_horizontal_region_clear_states(TintaApp *app);
+bool tinta_collapsible_header_at(const TintaApp *app, int x, int y);
+bool tinta_toggle_collapsible_at(TintaApp *app, int x, int y, bool animate);
+bool tinta_block_animation_tick(TintaApp *app, ULONGLONG now);
+bool tinta_block_animation_active(const TintaApp *app);
+bool tinta_expand_run_block(TintaApp *app, const TintaTextRun *run);
+bool tinta_run_is_visually_exposed(const TintaApp *app,
+                                   const TintaTextRun *run);
 void tinta_hit_test(TintaApp *app, float x, float y, size_t *position, const char **url);
 bool tinta_text_at(TintaApp *app, float x, float y, const char **url);
 bool tinta_copy_selection(TintaApp *app);
 bool tinta_copy_code_at(TintaApp *app, int x, int y, bool *copied);
+bool tinta_copy_mermaid_at(TintaApp *app, int x, int y, bool *copied);
+bool tinta_copy_svg_at(TintaApp *app, int x, int y, bool *copied);
+bool tinta_copy_document_at(TintaApp *app, int x, int y, bool *copied);
+bool tinta_document_button_at(const TintaApp *app, int x, int y);
 int tinta_code_block_at(const TintaApp *app, int x, int y);
 bool tinta_code_button_at(const TintaApp *app, int x, int y);
+int tinta_mermaid_block_at(const TintaApp *app, int x, int y);
+bool tinta_mermaid_button_at(const TintaApp *app, int x, int y);
+int tinta_svg_block_at(const TintaApp *app, int x, int y);
+bool tinta_svg_button_at(const TintaApp *app, int x, int y);
 bool tinta_jump_to_internal_link(TintaApp *app, const char *url);
 
 bool tinta_image_resource_get(TintaApp *app, const char *url,

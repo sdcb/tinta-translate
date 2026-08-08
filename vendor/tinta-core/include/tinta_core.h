@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define TINTA_CORE_VERSION_MAJOR 1
-#define TINTA_CORE_VERSION_MINOR 0
+#define TINTA_CORE_VERSION_MINOR 1
 #define TINTA_CORE_VERSION_PATCH 0
 
 /* Register this class with TintaCoreInitialize before calling CreateWindowExW. */
@@ -76,10 +76,10 @@ enum {
     TINTA_OPTION_SELECTION = 0x0001,
     TINTA_OPTION_KEYBOARD_NAVIGATION = 0x0002,
     TINTA_OPTION_MOUSE_ZOOM = 0x0004,
-    TINTA_OPTION_CODE_COPY_BUTTON = 0x0008,
     TINTA_OPTION_LOCAL_IMAGES = 0x0010,
     TINTA_OPTION_REMOTE_IMAGES = 0x0020,
-    TINTA_OPTION_OPEN_UNHANDLED_LINKS = 0x0040
+    TINTA_OPTION_OPEN_UNHANDLED_LINKS = 0x0040,
+    TINTA_OPTION_DOCUMENT_COPY_BUTTON = 0x0080
 };
 
 typedef struct TintaOptions {
@@ -103,6 +103,15 @@ typedef struct TintaAutoSize {
     float min_height;             /* 0 = no explicit minimum. */
     float max_height;             /* Used with TINTA_AUTOSIZE_MAX_HEIGHT. */
 } TintaAutoSize;
+
+/* Page margins in 96-DPI device-independent pixels. */
+typedef struct TintaPageMargins {
+    UINT cb_size;
+    float left;
+    float top;
+    float right;
+    float bottom;
+} TintaPageMargins;
 
 typedef struct TintaLimits {
     UINT cb_size;
@@ -280,7 +289,8 @@ enum {
     TINTA_CAPABILITY_SYNTAX = 0x0004,
     TINTA_CAPABILITY_REMOTE_IMAGES = 0x0008,
     TINTA_CAPABILITY_LOCAL_IMAGES = 0x0010,
-    TINTA_CAPABILITY_STREAMING = 0x0020
+    TINTA_CAPABILITY_STREAMING = 0x0020,
+    TINTA_CAPABILITY_SVG = 0x0040
 };
 
 typedef struct TintaVersionInfo {
@@ -316,6 +326,7 @@ typedef struct TintaStats {
  * TMM_SETBASEURI        lParam = const wchar_t *; rejected during a stream.
  * TMM_SET/GETOPTIONS    lParam = TintaOptions *.
  * TMM_SET/GETAUTOSIZE   lParam = TintaAutoSize *.
+ * TMM_SET/GETPAGEMARGINS lParam = TintaPageMargins *.
  * TMM_SET/GETLIMITS     lParam = TintaLimits *.
  * TMM_SETBUILTINTHEME   wParam = TintaBuiltinTheme.
  * TMM_SETCUSTOMTHEME    lParam = const TintaThemeSpec *.
@@ -379,6 +390,8 @@ typedef struct TintaStats {
 #define TMM_GETVERSION            (TMM_FIRST + 31)
 #define TMM_GETCAPABILITIES       (TMM_FIRST + 32)
 #define TMM_GETSTATS              (TMM_FIRST + 33)
+#define TMM_SETPAGEMARGINS        (TMM_FIRST + 34)
+#define TMM_GETPAGEMARGINS        (TMM_FIRST + 35)
 
 /*
  * WM_NOTIFY codes sent synchronously to the parent window.
