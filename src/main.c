@@ -606,7 +606,8 @@ static bool create_controls(App *app) {
         options.cb_size = sizeof(options);
         options.flags = TINTA_OPTION_SELECTION |
                         TINTA_OPTION_KEYBOARD_NAVIGATION |
-                        TINTA_OPTION_MOUSE_ZOOM;
+                        TINTA_OPTION_MOUSE_ZOOM |
+                        TINTA_OPTION_DOCUMENT_COPY_BUTTON;
         SendMessageW(app->output, TMM_SETOPTIONS, 0, (LPARAM)&options);
         margins.cb_size = sizeof(margins);
         margins.left = 20.0f;
