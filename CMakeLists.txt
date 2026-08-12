@@ -10,10 +10,16 @@ option(TINTA_TRANSLATE_BUILD_TESTS "Build unit tests" ON)
 set(TINTA_CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/tinta-core)
 add_library(tinta_core STATIC
     ${TINTA_CORE_DIR}/vendor/md4c/src/md4c.c
+    ${TINTA_CORE_DIR}/vendor/md4c/src/entity.c
     ${TINTA_CORE_DIR}/src/app.c
     ${TINTA_CORE_DIR}/src/control.c
+    ${TINTA_CORE_DIR}/src/control_api.c
+    ${TINTA_CORE_DIR}/src/control_document.c
+    ${TINTA_CORE_DIR}/src/control_input.c
     ${TINTA_CORE_DIR}/src/core.c
     ${TINTA_CORE_DIR}/src/document.c
+    ${TINTA_CORE_DIR}/src/editor.c
+    ${TINTA_CORE_DIR}/src/editor_document.c
     ${TINTA_CORE_DIR}/src/markdown.c
     ${TINTA_CORE_DIR}/src/renderer.c
     ${TINTA_CORE_DIR}/src/stream_async.c
@@ -27,8 +33,10 @@ target_include_directories(tinta_core PUBLIC ${TINTA_CORE_DIR}/include)
 target_compile_definitions(tinta_core PRIVATE
     UNICODE _UNICODE TINTA_CORE_BUILD _CRT_SECURE_NO_WARNINGS
     TINTA_ENABLE_UIA=0 TINTA_ENABLE_MERMAID=0 TINTA_ENABLE_SYNTAX=0
-    TINTA_ENABLE_REMOTE_IMAGES=0 TINTA_ENABLE_LOCAL_IMAGES=0)
-target_link_libraries(tinta_core PRIVATE d2d1 dwrite advapi32 shell32 shlwapi)
+    TINTA_ENABLE_REMOTE_IMAGES=0 TINTA_ENABLE_LOCAL_IMAGES=0
+    TINTA_ENABLE_SVG=0 TINTA_ENABLE_MATH=0)
+target_link_libraries(tinta_core PRIVATE
+    d2d1 dwrite imm32 advapi32 shell32 shlwapi)
 
 add_library(cjson STATIC vendor/cjson/cJSON.c)
 target_include_directories(cjson PUBLIC vendor/cjson)

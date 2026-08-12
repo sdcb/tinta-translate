@@ -23,6 +23,8 @@ typedef enum TintaElementType {
     TINTA_ELEMENT_HTML_BLOCK,
     TINTA_ELEMENT_TEXT,
     TINTA_ELEMENT_CODE,
+    TINTA_ELEMENT_MATH_INLINE,
+    TINTA_ELEMENT_MATH_DISPLAY,
     TINTA_ELEMENT_EMPHASIS,
     TINTA_ELEMENT_STRONG,
     TINTA_ELEMENT_LINK,
@@ -34,7 +36,10 @@ typedef enum TintaElementType {
     TINTA_ELEMENT_HIGHLIGHT,
     TINTA_ELEMENT_SUPERSCRIPT,
     TINTA_ELEMENT_SUBSCRIPT,
-    TINTA_ELEMENT_STRIKETHROUGH
+    TINTA_ELEMENT_STRIKETHROUGH,
+    TINTA_ELEMENT_DETAILS,
+    TINTA_ELEMENT_SUMMARY,
+    TINTA_ELEMENT_DETAILS_END
 } TintaElementType;
 
 typedef struct TintaElement TintaElement;
@@ -45,6 +50,7 @@ struct TintaElement {
     char *url;
     char *title;
     char *language;
+    char *raw;
     int level;
     bool ordered;
     bool tight;
@@ -54,7 +60,10 @@ struct TintaElement {
     int align;
     int col_count;
     int alert_kind;
+    bool open;
+    bool html_unclosed;
     size_t source_offset;
+    size_t source_length;
     TintaElement **children;
     size_t child_count;
     size_t child_capacity;

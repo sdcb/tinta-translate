@@ -13,20 +13,15 @@ typedef struct ParserContext {
     TintaVec stack;
     TintaStr8 current_text;
     const char *input_start;
+    size_t input_length;
+    size_t current_source_begin;
+    size_t current_source_end;
     bool failed;
-    bool suppress_rp_text;
     size_t max_depth;
 } ParserContext;
 
 static _Thread_local size_t current_node_limit;
 static _Thread_local size_t current_node_count;
-
-typedef struct ExtensionMatch {
-    size_t start;
-    size_t content_len;
-    size_t delimiter_len;
-    TintaElementType type;
-} ExtensionMatch;
 
 static uint64_t markdown_time_us(void) {
     struct timespec value;
@@ -35,18 +30,6 @@ static uint64_t markdown_time_us(void) {
                (uint64_t)value.tv_nsec / 1000ULL;
     }
     return (uint64_t)clock() * 1000000ULL / CLOCKS_PER_SEC;
-}
-
-typedef struct HtmlTag {
-    TintaStr8 name;
-    TintaStr8 href;
-    TintaStr8 title;
-    bool closing;
-    bool self_closing;
-} HtmlTag;
-
-static bool is_space_char(char value) {
-    return isspace((unsigned char)value) != 0;
 }
 
 static char *empty_string(void) { return tinta_str8_dup("", 0); }
@@ -60,11 +43,14 @@ TintaElement *tinta_element_create(TintaElementType type) {
     element->type = type;
     element->start = 1;
     element->source_offset = SIZE_MAX;
+    element->source_length = 0;
     element->text = empty_string();
     element->url = empty_string();
     element->title = empty_string();
     element->language = empty_string();
-    if (!element->text || !element->url || !element->title || !element->language) {
+    element->raw = empty_string();
+    if (!element->text || !element->url || !element->title ||
+        !element->language || !element->raw) {
         tinta_element_destroy(element);
         return NULL;
     }
@@ -80,6 +66,7 @@ void tinta_element_destroy(TintaElement *element) {
     free(element->url);
     free(element->title);
     free(element->language);
+    free(element->raw);
     free(element);
 }
 
@@ -116,7 +103,9 @@ static TintaElement *context_current(ParserContext *context) {
 static bool context_flush_text(ParserContext *context) {
     TintaElement *current = context_current(context);
     if (!context->current_text.len || !current) return true;
-    if (current->type == TINTA_ELEMENT_HTML_BLOCK) {
+    if (current->type == TINTA_ELEMENT_HTML_BLOCK ||
+        current->type == TINTA_ELEMENT_MATH_INLINE ||
+        current->type == TINTA_ELEMENT_MATH_DISPLAY) {
         size_t old = strlen(current->text);
         char *text = (char *)realloc(current->text, old + context->current_text.len + 1);
         if (!text) return false;
@@ -131,9 +120,38 @@ static bool context_flush_text(ParserContext *context) {
             tinta_element_destroy(text);
             return false;
         }
+        text->source_offset = context->current_source_begin;
+        text->source_length = context->current_source_begin == SIZE_MAX ? 0 :
+            context->current_source_end - context->current_source_begin;
     }
     tinta_str8_clear(&context->current_text);
+    context->current_source_begin = SIZE_MAX;
+    context->current_source_end = SIZE_MAX;
     return true;
+}
+
+static bool context_append_text(ParserContext *context, const char *text,
+                                size_t size,
+                                const MD_SOURCE_RANGE *source) {
+    size_t begin = SIZE_MAX;
+    size_t end = SIZE_MAX;
+    if (source && source->begin != MD_OFFSET_INVALID &&
+        source->end >= source->begin) {
+        begin = source->begin;
+        end = source->end;
+    }
+    if (context->current_text.len &&
+        (begin == SIZE_MAX || context->current_source_end == SIZE_MAX ||
+         begin != context->current_source_end)) {
+        if (!context_flush_text(context)) return false;
+    }
+    if (!context->current_text.len) {
+        context->current_source_begin = begin;
+        context->current_source_end = end;
+    } else {
+        context->current_source_end = end;
+    }
+    return tinta_str8_append(&context->current_text, text, size);
 }
 
 static bool context_push(ParserContext *context, TintaElement *element) {
@@ -149,17 +167,24 @@ static void context_pop(ParserContext *context) {
     if (context->stack.len > 1) context->stack.len--;
 }
 
-static bool context_add_leaf(ParserContext *context, TintaElementType type) {
+static bool context_add_leaf(ParserContext *context, TintaElementType type,
+                             const MD_SOURCE_RANGE *source) {
     TintaElement *current = context_current(context);
     TintaElement *element = tinta_element_create(type);
     if (!current || !element || !tinta_element_add_child(current, element)) {
         tinta_element_destroy(element);
         return false;
     }
+    if (source && source->begin != MD_OFFSET_INVALID &&
+        source->end >= source->begin) {
+        element->source_offset = source->begin;
+        element->source_length = source->end - source->begin;
+    }
     return true;
 }
 
-static int enter_block(MD_BLOCKTYPE type, void *detail, void *userdata) {
+static int enter_block(MD_BLOCKTYPE type, void *detail,
+                       const MD_SOURCE_RANGE *source, void *userdata) {
     ParserContext *context = (ParserContext *)userdata;
     TintaElement *element = NULL;
     if (!context_flush_text(context)) goto failed;
@@ -218,7 +243,20 @@ static int enter_block(MD_BLOCKTYPE type, void *detail, void *userdata) {
             if (element) element->align = (int)((MD_BLOCK_TD_DETAIL *)detail)->align;
             break;
         case MD_BLOCK_HTML: element = tinta_element_create(TINTA_ELEMENT_HTML_BLOCK); break;
+        case MD_BLOCK_DETAILS:
+            element = tinta_element_create(TINTA_ELEMENT_DETAILS);
+            if (element)
+                element->open = ((MD_BLOCK_DETAILS_DETAIL *)detail)->is_open != 0;
+            break;
+        case MD_BLOCK_SUMMARY:
+            element = tinta_element_create(TINTA_ELEMENT_SUMMARY);
+            break;
         default: return 0;
+    }
+    if (element && source && source->begin != MD_OFFSET_INVALID) {
+        element->source_offset = source->begin;
+        element->source_length = source->end >= source->begin ?
+            source->end - source->begin : 0;
     }
     if (!element || !context_push(context, element)) goto failed;
     return 0;
@@ -228,41 +266,56 @@ failed:
     return 1;
 }
 
-static bool parse_html_into_elements(const char *html, TintaElement *parent);
-
-static int leave_block(MD_BLOCKTYPE type, void *detail, void *userdata) {
+static int leave_block(MD_BLOCKTYPE type, void *detail,
+                       const MD_SOURCE_RANGE *source, void *userdata) {
     ParserContext *context = (ParserContext *)userdata;
     (void)detail;
+    (void)source;
     if (!context_flush_text(context)) { context->failed = true; return 1; }
     switch (type) {
         case MD_BLOCK_DOC:
         case MD_BLOCK_THEAD:
         case MD_BLOCK_TBODY: return 0;
-        case MD_BLOCK_HTML: {
-            TintaElement *html = context_current(context);
-            if (html && html->text[0] && !parse_html_into_elements(html->text, html)) {
-                context->failed = true;
-                return 1;
-            }
-            if (html && !replace_string(&html->text, "", 0)) {
-                context->failed = true;
-                return 1;
-            }
-            context_pop(context);
-            return 0;
-        }
         default: context_pop(context); return 0;
     }
 }
 
-static int enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
+static int enter_span(MD_SPANTYPE type, void *detail,
+                      const MD_SOURCE_RANGE *source, void *userdata) {
     ParserContext *context = (ParserContext *)userdata;
     TintaElement *element = NULL;
     if (!context_flush_text(context)) goto failed;
     switch (type) {
         case MD_SPAN_EM: element = tinta_element_create(TINTA_ELEMENT_EMPHASIS); break;
         case MD_SPAN_STRONG: element = tinta_element_create(TINTA_ELEMENT_STRONG); break;
+        case MD_SPAN_DEL: element = tinta_element_create(TINTA_ELEMENT_STRIKETHROUGH); break;
+        case MD_SPAN_MARK: element = tinta_element_create(TINTA_ELEMENT_HIGHLIGHT); break;
         case MD_SPAN_CODE: element = tinta_element_create(TINTA_ELEMENT_CODE); break;
+        case MD_SPAN_SUBSCRIPT: element = tinta_element_create(TINTA_ELEMENT_SUBSCRIPT); break;
+        case MD_SPAN_SUPERSCRIPT: element = tinta_element_create(TINTA_ELEMENT_SUPERSCRIPT); break;
+        case MD_SPAN_RUBY: element = tinta_element_create(TINTA_ELEMENT_RUBY); break;
+        case MD_SPAN_RUBY_TEXT: element = tinta_element_create(TINTA_ELEMENT_RUBY_TEXT); break;
+        case MD_SPAN_LATEXMATH:
+        case MD_SPAN_LATEXMATH_DISPLAY: {
+            MD_SPAN_LATEXMATH_DETAIL *math =
+                (MD_SPAN_LATEXMATH_DETAIL *)detail;
+            bool display = type == MD_SPAN_LATEXMATH_DISPLAY;
+            element = tinta_element_create(display ?
+                TINTA_ELEMENT_MATH_DISPLAY : TINTA_ELEMENT_MATH_INLINE);
+            if (element && source && source->begin != MD_OFFSET_INVALID &&
+                math && math->content.begin != MD_OFFSET_INVALID &&
+                source->end >= source->begin &&
+                math->content.end >= math->content.begin &&
+                source->end <= context->input_length &&
+                math->content.end <= context->input_length &&
+                (!replace_string(&element->raw,
+                    context->input_start + source->begin,
+                    source->end - source->begin) ||
+                 !replace_string(&element->text,
+                    context->input_start + math->content.begin,
+                    math->content.end - math->content.begin))) goto failed;
+            break;
+        }
         case MD_SPAN_A: {
             MD_SPAN_A_DETAIL *a = (MD_SPAN_A_DETAIL *)detail;
             element = tinta_element_create(TINTA_ELEMENT_LINK);
@@ -279,6 +332,12 @@ static int enter_span(MD_SPANTYPE type, void *detail, void *userdata) {
         }
         default: return 0;
     }
+    if (element && source && source->begin != MD_OFFSET_INVALID &&
+        element->source_offset == SIZE_MAX) {
+        element->source_offset = source->begin;
+        element->source_length = source->end >= source->begin ?
+            source->end - source->begin : 0;
+    }
     if (!element || !context_push(context, element)) goto failed;
     return 0;
 failed:
@@ -287,243 +346,57 @@ failed:
     return 1;
 }
 
-static int leave_span(MD_SPANTYPE type, void *detail, void *userdata) {
+static int leave_span(MD_SPANTYPE type, void *detail,
+                      const MD_SOURCE_RANGE *source, void *userdata) {
     ParserContext *context = (ParserContext *)userdata;
     (void)detail;
+    (void)source;
     if (!context_flush_text(context)) { context->failed = true; return 1; }
     switch (type) {
-        case MD_SPAN_EM: case MD_SPAN_STRONG: case MD_SPAN_CODE:
+        case MD_SPAN_EM: case MD_SPAN_STRONG: case MD_SPAN_DEL:
+        case MD_SPAN_MARK: case MD_SPAN_CODE:
+        case MD_SPAN_SUBSCRIPT: case MD_SPAN_SUPERSCRIPT:
+        case MD_SPAN_RUBY: case MD_SPAN_RUBY_TEXT:
+        case MD_SPAN_LATEXMATH: case MD_SPAN_LATEXMATH_DISPLAY:
         case MD_SPAN_A: case MD_SPAN_IMG: context_pop(context); break;
         default: break;
     }
     return 0;
 }
 
-static bool is_br_tag(const MD_CHAR *text, MD_SIZE size) {
-    char normalized[8];
-    size_t length = 0, i;
-    if (size < 4 || size >= sizeof(normalized) || text[0] != '<' || text[size - 1] != '>') return false;
-    for (i = 0; i < size; i++) if (!is_space_char(text[i])) normalized[length++] = (char)tolower((unsigned char)text[i]);
-    normalized[length] = 0;
-    return strcmp(normalized, "<br>") == 0 || strcmp(normalized, "<br/>") == 0;
-}
-
-static bool html_tag_eq(const MD_CHAR *text, MD_SIZE size, const char *name,
-                        bool closing) {
-    char normalized[24];
-    size_t length = 0, i;
-    if (size < 3 || size >= sizeof(normalized) || text[0] != '<' ||
-        text[size - 1] != '>') return false;
-    for (i = 0; i < size; i++)
-        if (!is_space_char(text[i]))
-            normalized[length++] = (char)tolower((unsigned char)text[i]);
-    normalized[length] = 0;
-    if (closing)
-        return normalized[1] == '/' &&
-            !strncmp(normalized + 2, name, strlen(name)) &&
-            normalized[2 + strlen(name)] == '>';
-    return normalized[1] != '/' &&
-        !strncmp(normalized + 1, name, strlen(name)) &&
-        (normalized[1 + strlen(name)] == '>' ||
-         (normalized[1 + strlen(name)] == '/' &&
-          normalized[2 + strlen(name)] == '>'));
-}
-
-static bool handle_inline_html_container(ParserContext *context,
-                                         TintaElementType type,
-                                         bool closing) {
-    TintaElement *current;
-    TintaElement *element;
-    if (!context_flush_text(context)) return false;
-    current = context_current(context);
-    if (closing) {
-        if (current && current->type == type) context_pop(context);
-        return true;
-    }
-    element = tinta_element_create(type);
-    if (!element) return false;
-    if (!context_push(context, element)) {
-        if (!element->parent) tinta_element_destroy(element);
-        return false;
-    }
-    return true;
-}
-
-static int text_callback(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *userdata) {
+static int text_callback(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
+                         const MD_SOURCE_RANGE *source, void *userdata) {
     ParserContext *context = (ParserContext *)userdata;
     TintaElement *current = context_current(context);
-    if (context->input_start && current && current->source_offset == SIZE_MAX)
-        current->source_offset = (size_t)(text - context->input_start);
+    if (current && current->source_offset == SIZE_MAX && source &&
+        source->begin != MD_OFFSET_INVALID) {
+        current->source_offset = source->begin;
+        current->source_length = source->end >= source->begin ?
+            source->end - source->begin : 0;
+    }
     switch (type) {
         case MD_TEXT_HTML:
-            if (current && current->type != TINTA_ELEMENT_HTML_BLOCK && is_br_tag(text, size)) {
-                if (!context_flush_text(context) || !context_add_leaf(context, TINTA_ELEMENT_HARD_BREAK)) goto failed;
-            } else if (current && current->type != TINTA_ELEMENT_HTML_BLOCK &&
-                       (html_tag_eq(text,size,"ruby",false) ||
-                        html_tag_eq(text,size,"ruby",true))) {
-                if (!handle_inline_html_container(context,TINTA_ELEMENT_RUBY,
-                        html_tag_eq(text,size,"ruby",true))) goto failed;
-            } else if (current && current->type != TINTA_ELEMENT_HTML_BLOCK &&
-                       (html_tag_eq(text,size,"rt",false) ||
-                        html_tag_eq(text,size,"rt",true))) {
-                if (!handle_inline_html_container(context,TINTA_ELEMENT_RUBY_TEXT,
-                        html_tag_eq(text,size,"rt",true))) goto failed;
-            } else if (current && current->type != TINTA_ELEMENT_HTML_BLOCK &&
-                       html_tag_eq(text,size,"rp",false)) {
-                if (!context_flush_text(context)) goto failed;
-                context->suppress_rp_text = true;
-            } else if (current && current->type != TINTA_ELEMENT_HTML_BLOCK &&
-                       html_tag_eq(text,size,"rp",true)) {
-                tinta_str8_clear(&context->current_text);
-                context->suppress_rp_text = false;
-            } else if (!tinta_str8_append(&context->current_text, text, size)) goto failed;
-            break;
         case MD_TEXT_NORMAL:
         case MD_TEXT_CODE:
-            if (!context->suppress_rp_text &&
-                !tinta_str8_append(&context->current_text, text, size)) goto failed;
+            if (!context_append_text(context, text, size, source)) goto failed;
+            break;
+        case MD_TEXT_LATEXMATH:
+            /* Exact math text was copied from the detail's content range. */
             break;
         case MD_TEXT_SOFTBR:
-            if (!context_flush_text(context) || !context_add_leaf(context, TINTA_ELEMENT_SOFT_BREAK)) goto failed;
+            if (!context_flush_text(context) || !context_add_leaf(context, TINTA_ELEMENT_SOFT_BREAK, source)) goto failed;
             break;
         case MD_TEXT_BR:
-            if (!context_flush_text(context) || !context_add_leaf(context, TINTA_ELEMENT_HARD_BREAK)) goto failed;
-            break;
-        case MD_TEXT_ENTITY:
-            if (size == 4 && memcmp(text, "&lt;", 4) == 0) text = "<", size = 1;
-            else if (size == 4 && memcmp(text, "&gt;", 4) == 0) text = ">", size = 1;
-            else if (size == 5 && memcmp(text, "&amp;", 5) == 0) text = "&", size = 1;
-            else if (size == 6 && memcmp(text, "&quot;", 6) == 0) text = "\"", size = 1;
-            else if (size == 6 && memcmp(text, "&nbsp;", 6) == 0) text = " ", size = 1;
-            if (!tinta_str8_append(&context->current_text, text, size)) goto failed;
+            if (!context_flush_text(context) || !context_add_leaf(context, TINTA_ELEMENT_HARD_BREAK, source)) goto failed;
             break;
         default:
-            if (!tinta_str8_append(&context->current_text, text, size)) goto failed;
+            if (!context_append_text(context, text, size, source)) goto failed;
             break;
     }
     return 0;
 failed:
     context->failed = true;
     return 1;
-}
-
-static size_t find_bytes(const char *text, size_t length, const char *needle,
-                         size_t needle_length, size_t from) {
-    size_t i;
-    if (!needle_length || from > length || needle_length > length - from) return SIZE_MAX;
-    for (i = from; i + needle_length <= length; i++)
-        if (memcmp(text + i, needle, needle_length) == 0) return i;
-    return SIZE_MAX;
-}
-
-static bool find_extension(const char *text, size_t length, size_t from, ExtensionMatch *match) {
-    size_t i;
-    for (i = from; i < length; i++) {
-        char c = text[i];
-        if (c == '=' && i + 1 < length && text[i + 1] == '=') {
-            size_t close = find_bytes(text, length, "==", 2, i + 2);
-            if (close != SIZE_MAX && close > i + 2) {
-                match->start = i; match->content_len = close - i - 2;
-                match->delimiter_len = 2; match->type = TINTA_ELEMENT_HIGHLIGHT; return true;
-            }
-        } else if (c == '~' && i + 1 < length && text[i + 1] == '~') {
-            size_t close = find_bytes(text, length, "~~", 2, i + 2);
-            if (close != SIZE_MAX && close > i + 2) {
-                match->start = i; match->content_len = close - i - 2;
-                match->delimiter_len = 2; match->type = TINTA_ELEMENT_STRIKETHROUGH; return true;
-            }
-            if (find_bytes(text, length, "~", 1, i + 2) == SIZE_MAX) continue;
-            i++;
-        } else if (c == '^' || c == '~') {
-            size_t close = find_bytes(text, length, &c, 1, i + 1), j;
-            bool has_space = false;
-            if (close == SIZE_MAX || close == i + 1) continue;
-            for (j = i + 1; j < close; j++) if (text[j] == ' ' || text[j] == '\t' || text[j] == '\n') { has_space = true; break; }
-            if (has_space) continue;
-            match->start = i; match->content_len = close - i - 1;
-            match->delimiter_len = 1;
-            match->type = c == '^' ? TINTA_ELEMENT_SUPERSCRIPT : TINTA_ELEMENT_SUBSCRIPT;
-            return true;
-        }
-    }
-    return false;
-}
-
-static TintaElement *make_text(const char *text, size_t length) {
-    TintaElement *element = tinta_element_create(TINTA_ELEMENT_TEXT);
-    if (!element || !replace_string(&element->text, text, length)) {
-        tinta_element_destroy(element);
-        return NULL;
-    }
-    return element;
-}
-
-static bool split_extensions(TintaElement *parent) {
-    TintaVec rebuilt;
-    size_t i;
-    bool changed = false;
-    if (parent->type == TINTA_ELEMENT_CODE || parent->type == TINTA_ELEMENT_CODE_BLOCK ||
-        parent->type == TINTA_ELEMENT_MERMAID_DIAGRAM) return true;
-    tinta_vec_init(&rebuilt, sizeof(TintaElement *));
-    for (i = 0; i < parent->child_count; i++) {
-        TintaElement *child = parent->children[i];
-        if (child->type != TINTA_ELEMENT_TEXT) {
-            if (!split_extensions(child) || !tinta_vec_push(&rebuilt, &child)) goto failed;
-        } else {
-            size_t length = strlen(child->text), cursor = 0;
-            ExtensionMatch match;
-            bool any = false;
-            while (find_extension(child->text, length, cursor, &match)) {
-                TintaElement *span, *content;
-                any = changed = true;
-                if (match.start > cursor) {
-                    TintaElement *prefix = make_text(child->text + cursor, match.start - cursor);
-                    if (!prefix || !tinta_vec_push(&rebuilt, &prefix)) { tinta_element_destroy(prefix); goto failed; }
-                    prefix->parent = parent;
-                }
-                span = tinta_element_create(match.type);
-                content = make_text(child->text + match.start + match.delimiter_len, match.content_len);
-                if (!span || !content || !tinta_element_add_child(span, content) ||
-                    !tinta_vec_push(&rebuilt, &span)) {
-                    if (content && !content->parent) tinta_element_destroy(content);
-                    tinta_element_destroy(span);
-                    goto failed;
-                }
-                span->parent = parent;
-                cursor = match.start + match.delimiter_len * 2 + match.content_len;
-            }
-            if (!any) {
-                if (!tinta_vec_push(&rebuilt, &child)) goto failed;
-            } else {
-                if (cursor < length) {
-                    TintaElement *suffix = make_text(child->text + cursor, length - cursor);
-                    if (!suffix || !tinta_vec_push(&rebuilt, &suffix)) { tinta_element_destroy(suffix); goto failed; }
-                    suffix->parent = parent;
-                }
-                child->child_count = 0;
-                tinta_element_destroy(child);
-            }
-        }
-    }
-    if (changed) {
-        free(parent->children);
-        parent->children = (TintaElement **)rebuilt.data;
-        parent->child_count = rebuilt.len;
-        parent->child_capacity = rebuilt.cap;
-    } else tinta_vec_destroy(&rebuilt);
-    return true;
-failed:
-    if (changed) {
-        size_t j;
-        for (j = 0; j < rebuilt.len; j++) {
-            TintaElement *item = TINTA_VEC_AT(TintaElement *, rebuilt, j);
-            bool belonged = false;
-            for (i = 0; i < parent->child_count; i++) if (parent->children[i] == item) belonged = true;
-            if (!belonged) tinta_element_destroy(item);
-        }
-    }
-    tinta_vec_destroy(&rebuilt);
-    return false;
 }
 
 static void remove_children(TintaElement *parent, size_t index, size_t count) {
@@ -592,12 +465,19 @@ TintaParseResult tinta_markdown_parse(const char *markdown, size_t length,
     tinta_vec_init(&context.stack, sizeof(TintaElement *));
     tinta_str8_init(&context.current_text);
     context.input_start = markdown ? markdown : "";
+    context.input_length = length;
+    context.current_source_begin = SIZE_MAX;
+    context.current_source_end = SIZE_MAX;
     if (!context.root || !tinta_vec_push(&context.stack, &context.root)) goto failed;
     if (options.tables) flags |= MD_FLAG_TABLES;
     if (options.permissive_auto_links) flags |= MD_FLAG_PERMISSIVEAUTOLINKS;
     if (options.permissive_urls) flags |= MD_FLAG_PERMISSIVEURLAUTOLINKS;
     if (options.task_lists) flags |= MD_FLAG_TASKLISTS;
+    flags |= MD_FLAG_LATEXMATHSPANS | MD_FLAG_TINTA_HTML |
+             MD_FLAG_HIGHLIGHT | MD_FLAG_STRIKETHROUGH |
+             MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS;
     memset(&parser, 0, sizeof(parser));
+    parser.abi_version = MD_PARSER_ABI_VERSION;
     parser.flags = flags;
     parser.enter_block = enter_block;
     parser.leave_block = leave_block;
@@ -605,14 +485,14 @@ TintaParseResult tinta_markdown_parse(const char *markdown, size_t length,
     parser.leave_span = leave_span;
     parser.text = text_callback;
     start = markdown_time_us();
-    status = md_parse(context.input_start, (MD_SIZE)length, &parser, &context);
+    status = md_parse(context.input_start, (MD_SIZE)length,
+                      &parser, &context);
     {
         uint64_t elapsed = markdown_time_us() - start;
         result.parse_time_us = elapsed > (uint64_t)SIZE_MAX ?
             SIZE_MAX : (size_t)elapsed;
     }
-    if (status || context.failed || !context_flush_text(&context) ||
-        !split_extensions(context.root)) goto failed;
+    if (status || context.failed || !context_flush_text(&context)) goto failed;
     detect_alerts(context.root);
     result.root = context.root;
     result.success = true;
@@ -664,150 +544,8 @@ void tinta_parse_result_destroy(TintaParseResult *result) {
 const char *tinta_element_type_name(TintaElementType type) {
     static const char *names[] = {"Document", "Paragraph", "Heading", "CodeBlock", "MermaidDiagram",
         "BlockQuote", "List", "ListItem", "HorizontalRule", "Table", "TableRow", "TableCell",
-        "HtmlBlock", "Text", "Code", "Emphasis", "Strong", "Link", "Image", "SoftBreak",
-        "HardBreak", "Ruby", "RubyText", "Highlight", "Superscript", "Subscript", "Strikethrough"};
+        "HtmlBlock", "Text", "Code", "MathInline", "MathDisplay", "Emphasis", "Strong", "Link", "Image", "SoftBreak",
+        "HardBreak", "Ruby", "RubyText", "Highlight", "Superscript", "Subscript", "Strikethrough",
+        "Details", "Summary", "DetailsEnd"};
     return (unsigned)type < sizeof(names) / sizeof(names[0]) ? names[type] : "Unknown";
-}
-
-static bool html_tag_init(HtmlTag *tag) {
-    memset(tag, 0, sizeof(*tag));
-    return tinta_str8_init(&tag->name) && tinta_str8_init(&tag->href) && tinta_str8_init(&tag->title);
-}
-
-static void html_tag_destroy(HtmlTag *tag) {
-    tinta_str8_destroy(&tag->name); tinta_str8_destroy(&tag->href); tinta_str8_destroy(&tag->title);
-}
-
-static bool extract_attribute(const char *tag, size_t length, const char *attribute, TintaStr8 *output) {
-    size_t attribute_length = strlen(attribute), i;
-    for (i = 1; i + attribute_length < length; i++) {
-        size_t j, position;
-        if (i > 1 && (isalnum((unsigned char)tag[i - 1]) || tag[i - 1] == '-' || tag[i - 1] == '_')) continue;
-        for (j = 0; j < attribute_length; j++) if (tolower((unsigned char)tag[i + j]) != tolower((unsigned char)attribute[j])) break;
-        if (j != attribute_length) continue;
-        position = i + attribute_length;
-        while (position < length && is_space_char(tag[position])) position++;
-        if (position >= length || tag[position++] != '=') continue;
-        while (position < length && is_space_char(tag[position])) position++;
-        if (position < length && (tag[position] == '"' || tag[position] == '\'')) {
-            char quote = tag[position++];
-            size_t start = position;
-            while (position < length && tag[position] != quote) position++;
-            return tinta_str8_assign(output, tag + start, position - start);
-        }
-    }
-    return true;
-}
-
-static bool parse_html_tag(const char *text, size_t length, HtmlTag *tag) {
-    size_t start = 1, end, i;
-    if (length > 1 && text[1] == '/') { tag->closing = true; start = 2; }
-    end = start;
-    while (end < length && !is_space_char(text[end]) && text[end] != '/' && text[end] != '>') end++;
-    if (!tinta_str8_assign(&tag->name, text + start, end - start)) return false;
-    for (i = 0; i < tag->name.len; i++) tag->name.data[i] = (char)tolower((unsigned char)tag->name.data[i]);
-    tag->self_closing = length >= 2 && text[length - 2] == '/';
-    return extract_attribute(text, length, "href", &tag->href) &&
-           extract_attribute(text, length, "title", &tag->title);
-}
-
-static TintaElementType html_element_type(const char *name, int *heading_level) {
-    *heading_level = 0;
-    if (!strcmp(name, "ul") || !strcmp(name, "ol")) return TINTA_ELEMENT_LIST;
-    if (!strcmp(name, "li")) return TINTA_ELEMENT_LIST_ITEM;
-    if (!strcmp(name, "a")) return TINTA_ELEMENT_LINK;
-    if (!strcmp(name, "strong") || !strcmp(name, "b")) return TINTA_ELEMENT_STRONG;
-    if (!strcmp(name, "em") || !strcmp(name, "i")) return TINTA_ELEMENT_EMPHASIS;
-    if (!strcmp(name, "code")) return TINTA_ELEMENT_CODE;
-    if (!strcmp(name, "p")) return TINTA_ELEMENT_PARAGRAPH;
-    if (strlen(name) == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
-        *heading_level = name[1] - '0'; return TINTA_ELEMENT_HEADING;
-    }
-    if (!strcmp(name, "pre")) return TINTA_ELEMENT_CODE_BLOCK;
-    if (!strcmp(name, "blockquote")) return TINTA_ELEMENT_BLOCK_QUOTE;
-    if (!strcmp(name, "ruby")) return TINTA_ELEMENT_RUBY;
-    if (!strcmp(name, "rt")) return TINTA_ELEMENT_RUBY_TEXT;
-    return TINTA_ELEMENT_DOCUMENT;
-}
-
-static bool html_flush_text(TintaStr8 *buffer, TintaVec *stack) {
-    size_t start = 0, end = buffer->len;
-    TintaElement *parent, *text;
-    while (start < end && is_space_char(buffer->data[start])) start++;
-    while (end > start && is_space_char(buffer->data[end - 1])) end--;
-    if (start == end) { tinta_str8_clear(buffer); return true; }
-    parent = TINTA_VEC_AT(TintaElement *, *stack, stack->len - 1);
-    text = make_text(buffer->data + start, end - start);
-    tinta_str8_clear(buffer);
-    if (!text || !tinta_element_add_child(parent, text)) { tinta_element_destroy(text); return false; }
-    return true;
-}
-
-static bool parse_html_into_elements(const char *html, TintaElement *parent) {
-    TintaVec stack;
-    TintaStr8 buffer;
-    size_t length = strlen(html), position = 0;
-    tinta_vec_init(&stack, sizeof(TintaElement *));
-    tinta_str8_init(&buffer);
-    if (!tinta_vec_push(&stack, &parent)) goto failed;
-    while (position < length) {
-        size_t tag_start = find_bytes(html, length, "<", 1, position), tag_end;
-        HtmlTag tag;
-        int heading_level;
-        TintaElementType type;
-        if (tag_start == SIZE_MAX) { if (!tinta_str8_append(&buffer, html + position, length - position)) goto failed; break; }
-        if (tag_start > position && !tinta_str8_append(&buffer, html + position, tag_start - position)) goto failed;
-        if (!memcmp(html + tag_start, "<!--", tag_start + 4 <= length ? 4 : 0)) {
-            size_t comment_end = find_bytes(html, length, "-->", 3, tag_start + 4);
-            if (comment_end == SIZE_MAX) break;
-            position = comment_end + 3;
-            continue;
-        }
-        tag_end = find_bytes(html, length, ">", 1, tag_start + 1);
-        if (tag_end == SIZE_MAX) { if (!tinta_str8_append(&buffer, html + tag_start, length - tag_start)) goto failed; break; }
-        html_tag_init(&tag);
-        if (!parse_html_tag(html + tag_start, tag_end - tag_start + 1, &tag)) { html_tag_destroy(&tag); goto failed; }
-        if (!strcmp(tag.name.data, "br") || !strcmp(tag.name.data, "hr")) {
-            TintaElement *leaf;
-            if (!html_flush_text(&buffer, &stack)) { html_tag_destroy(&tag); goto failed; }
-            leaf = tinta_element_create(!strcmp(tag.name.data, "br") ? TINTA_ELEMENT_HARD_BREAK : TINTA_ELEMENT_HORIZONTAL_RULE);
-            if (!leaf || !tinta_element_add_child(TINTA_VEC_AT(TintaElement *, stack, stack.len - 1), leaf)) {
-                tinta_element_destroy(leaf); html_tag_destroy(&tag); goto failed;
-            }
-        } else if (!strcmp(tag.name.data, "rp")) {
-            if (!tag.closing) { if (!html_flush_text(&buffer, &stack)) { html_tag_destroy(&tag); goto failed; } }
-            else tinta_str8_clear(&buffer);
-        } else {
-            type = html_element_type(tag.name.data, &heading_level);
-            if (type != TINTA_ELEMENT_DOCUMENT) {
-                if (!html_flush_text(&buffer, &stack)) { html_tag_destroy(&tag); goto failed; }
-                if (!tag.closing) {
-                    TintaElement *element = tinta_element_create(type);
-                    TintaElement *current = TINTA_VEC_AT(TintaElement *, stack, stack.len - 1);
-                    if (!element) { html_tag_destroy(&tag); goto failed; }
-                    element->level = heading_level;
-                    if (type == TINTA_ELEMENT_LIST) {
-                        element->ordered = strcmp(tag.name.data, "ol") == 0;
-                        element->tight = true;
-                    }
-                    if (type == TINTA_ELEMENT_LINK &&
-                        (!replace_string(&element->url, tag.href.data ? tag.href.data : "", tag.href.len) ||
-                         !replace_string(&element->title, tag.title.data ? tag.title.data : "", tag.title.len))) {
-                        tinta_element_destroy(element); html_tag_destroy(&tag); goto failed;
-                    }
-                    if (!tinta_element_add_child(current, element) ||
-                        (!tag.self_closing && !tinta_vec_push(&stack, &element))) {
-                        if (!element->parent) tinta_element_destroy(element);
-                        html_tag_destroy(&tag); goto failed;
-                    }
-                } else if (stack.len > 1) stack.len--;
-            }
-        }
-        html_tag_destroy(&tag);
-        position = tag_end + 1;
-    }
-    if (!html_flush_text(&buffer, &stack)) goto failed;
-    tinta_vec_destroy(&stack); tinta_str8_destroy(&buffer); return true;
-failed:
-    tinta_vec_destroy(&stack); tinta_str8_destroy(&buffer); return false;
 }

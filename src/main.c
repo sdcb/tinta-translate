@@ -49,6 +49,7 @@ struct App {
     HWND output;
     HWND status;
     HFONT font;
+    HFONT search_font;
     HFONT input_font;
     int dpi;
     int left_width;
@@ -536,9 +537,10 @@ static bool create_controls(App *app) {
     app->clear_button = CreateWindowW(L"BUTTON", L"Clear All",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
         app->window, (HMENU)IDC_CLEAR, NULL, NULL);
-    app->input = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL |
-        ES_WANTRETURN | WS_VSCROLL, 0, 0, 1, 1,
+    app->input = CreateWindowExW(WS_EX_CLIENTEDGE,
+        TINTA_TEXT_EDITOR_CLASSW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_WANTRETURN | WS_VSCROLL,
+        0, 0, 1, 1,
         app->window, (HMENU)IDC_INPUT, NULL, NULL);
     app->translate_button = CreateWindowW(L"BUTTON", L"&Send",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
@@ -566,6 +568,10 @@ static bool create_controls(App *app) {
                 input_logfont.lfHeight -= increase;
             else
                 input_logfont.lfHeight += increase;
+            app->search_font = CreateFontIndirectW(&input_logfont);
+            input_logfont.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
+            wcsncpy_s(input_logfont.lfFaceName,
+                _countof(input_logfont.lfFaceName), L"Consolas", _TRUNCATE);
             app->input_font = CreateFontIndirectW(&input_logfont);
         }
     }
@@ -579,9 +585,10 @@ static bool create_controls(App *app) {
     }
     SendMessageW(app->search, EM_SETCUEBANNER, TRUE,
                  (LPARAM)L"Search history...");
+    if (app->search_font)
+        SendMessageW(app->search, WM_SETFONT, (WPARAM)app->search_font, TRUE);
     if (app->input_font) {
         SendMessageW(app->input, WM_SETFONT, (WPARAM)app->input_font, TRUE);
-        SendMessageW(app->search, WM_SETFONT, (WPARAM)app->input_font, TRUE);
     }
     SetWindowSubclass(app->input, input_subclass, 1, (DWORD_PTR)app);
     ListView_SetExtendedListViewStyle(app->history_list,
@@ -606,7 +613,7 @@ static bool create_controls(App *app) {
         options.flags = TINTA_OPTION_SELECTION |
                         TINTA_OPTION_KEYBOARD_NAVIGATION |
                         TINTA_OPTION_MOUSE_ZOOM |
-                        TINTA_OPTION_CODE_COPY_BUTTON;
+                        TINTA_OPTION_DOCUMENT_COPY_BUTTON;
         SendMessageW(app->output, TMM_SETOPTIONS, 0, (LPARAM)&options);
         set_output_theme(app, OUTPUT_REASONING_THEME);
     }
@@ -983,6 +990,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     }
     free(app.visible_indices);
     free(app.current_source);
+    if (app.search_font) DeleteObject(app.search_font);
     if (app.input_font) DeleteObject(app.input_font);
     history_free(&app.history);
     config_free(&app.config);
