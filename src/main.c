@@ -609,12 +609,19 @@ static bool create_controls(App *app) {
     }
     {
         TintaOptions options;
+        TintaPageMargins margins;
         options.cb_size = sizeof(options);
         options.flags = TINTA_OPTION_SELECTION |
                         TINTA_OPTION_KEYBOARD_NAVIGATION |
                         TINTA_OPTION_MOUSE_ZOOM |
                         TINTA_OPTION_DOCUMENT_COPY_BUTTON;
         SendMessageW(app->output, TMM_SETOPTIONS, 0, (LPARAM)&options);
+        margins.cb_size = sizeof(margins);
+        margins.left = 20.0f;
+        margins.top = 12.0f;
+        margins.right = 20.0f;
+        margins.bottom = 20.0f;
+        SendMessageW(app->output, TMM_SETPAGEMARGINS, 0, (LPARAM)&margins);
         set_output_theme(app, OUTPUT_REASONING_THEME);
     }
     return true;

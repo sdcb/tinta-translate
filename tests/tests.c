@@ -48,6 +48,12 @@ int wmain(void) {
     CHECK(translation_detect_mode(L"hello!") == TRANSLATION_EN_TEXT);
     CHECK(translation_detect_mode(L"hello\nworld") == TRANSLATION_EN_TEXT);
     CHECK(translation_detect_mode(L"API 中文") == TRANSLATION_ZH_TERM);
+    CHECK(translation_detect_mode(
+              L"Faraday Future announces debt restructuring is still "
+              L"progressing, with total liabilities reduced from "
+              L"approximately $350 million in 2025 to approximately $230 "
+              L"million\r\n\r\nIT之家 reported on August 4 that Faraday "
+              L"Future officially announced today.") == TRANSLATION_EN_TEXT);
     prompt = translation_build_system_prompt(TRANSLATION_ZH_TEXT);
     CHECK(prompt && wcsstr(prompt, L"already classified") != NULL);
     CHECK(wcsstr(prompt, L"Translate the Chinese sentence") != NULL);
