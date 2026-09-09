@@ -148,10 +148,16 @@ int wmain(void) {
     CHECK(record.stats.finished_ms == 1900.0);
     CHECK(record.has_mode && record.mode == TRANSLATION_ZH_TERM);
     history_record_free(&record);
-    CHECK(history_search(&history, L"hello", NULL, NULL, &matches,
+    CHECK(history_search(&history, L"hello", HISTORY_KIND_ALL, NULL, &matches,
                          &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 0);
     free(matches);
+    {
+        wchar_t direction[16];
+        history_format_direction(&history.entries[0], direction,
+                                 _countof(direction));
+        CHECK(wcscmp(direction, L"ZH(W)→EN") == 0);
+    }
     CHECK(_wfopen_s(&file, history.path, L"ab") == 0);
     CHECK(fwrite("{\"broken\"", 1, 9, file) == 9);
     fclose(file);
@@ -159,18 +165,26 @@ int wmain(void) {
     CHECK(history_append(&history, L"EN→ZH", L"test-model",
                           L"world", L"世界", TRANSLATION_EN_TERM, NULL));
     CHECK(history_reload(&history) && history.count == 2);
-    CHECK(history_search(&history, L"", L"ZH→EN", NULL, &matches,
+    CHECK(history_search(&history, L"", HISTORY_KIND_ZH_EN_WORD, NULL, &matches,
                          &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 0);
     free(matches);
-    CHECK(history_search(&history, L"", L"EN→ZH", NULL, &matches,
+    CHECK(history_search(&history, L"", HISTORY_KIND_ZH_EN, NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 0);
+    free(matches);
+    CHECK(history_search(&history, L"", HISTORY_KIND_EN_ZH_WORD, NULL, &matches,
                          &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 1);
+    free(matches);
+    CHECK(history_search(&history, L"", HISTORY_KIND_EN_ZH, NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 0);
     free(matches);
     {
         SYSTEMTIME local;
         CHECK(history_created_to_local(history.entries[0].created, &local));
-        CHECK(history_search(&history, L"", NULL, &local, &matches,
+        CHECK(history_search(&history, L"", HISTORY_KIND_ALL, &local, &matches,
                              &match_count, NULL));
         CHECK(match_count >= 1);
         free(matches);
@@ -194,6 +208,25 @@ int wmain(void) {
     fclose(file);
     file = NULL;
     CHECK(history_reload(&history) && history.count == 1);
+    CHECK(!history.entries[0].has_mode);
+    {
+        wchar_t direction[16];
+        history_format_direction(&history.entries[0], direction,
+                                 _countof(direction));
+        CHECK(wcscmp(direction, L"EN→ZH") == 0);
+    }
+    CHECK(history_search(&history, L"", HISTORY_KIND_EN_ZH, NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 1 && matches[0] == 0);
+    free(matches);
+    CHECK(history_search(&history, L"", HISTORY_KIND_EN_ZH_WORD, NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 1 && matches[0] == 0);
+    free(matches);
+    CHECK(history_search(&history, L"", HISTORY_KIND_ZH_EN, NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 0);
+    free(matches);
     CHECK(history_load_record(&history, 0, &record));
     CHECK(!record.has_mode);
     CHECK(wcscmp(record.source, L"hello") == 0);

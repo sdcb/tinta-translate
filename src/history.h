@@ -16,6 +16,8 @@ typedef struct HistoryIndexEntry {
     wchar_t created[24];
     wchar_t direction[8];
     wchar_t preview[160];
+    bool has_mode;
+    TranslationMode mode;
 } HistoryIndexEntry;
 
 typedef struct HistoryRecord {
@@ -29,6 +31,14 @@ typedef struct HistoryRecord {
     TranslationMode mode;
     TranslationStats stats;
 } HistoryRecord;
+
+typedef enum HistoryKindFilter {
+    HISTORY_KIND_ALL = 0,
+    HISTORY_KIND_ZH_EN,
+    HISTORY_KIND_ZH_EN_WORD,
+    HISTORY_KIND_EN_ZH,
+    HISTORY_KIND_EN_ZH_WORD
+} HistoryKindFilter;
 
 typedef struct HistoryStore {
     wchar_t path[MAX_PATH * 4];
@@ -56,8 +66,10 @@ void history_format_display_time(const wchar_t *created_utc,
                                  wchar_t *buffer, size_t count);
 bool history_matches_local_date(const wchar_t *created_utc,
                                 const SYSTEMTIME *local_date);
+void history_format_direction(const HistoryIndexEntry *entry,
+                              wchar_t *buffer, size_t count);
 bool history_search(const HistoryStore *store, const wchar_t *query,
-                    const wchar_t *direction, const SYSTEMTIME *local_date,
+                    HistoryKindFilter kind, const SYSTEMTIME *local_date,
                     size_t **matches, size_t *match_count, HANDLE cancel_event);
 
 #endif

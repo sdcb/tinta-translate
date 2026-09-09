@@ -36,7 +36,7 @@ typedef struct SearchArgs {
     App *app;
     unsigned generation;
     wchar_t *query;
-    wchar_t *direction;
+    HistoryKindFilter kind;
     bool has_date;
     SYSTEMTIME local_date;
 } SearchArgs;
@@ -202,7 +202,7 @@ static unsigned __stdcall search_worker(void *parameter) {
     SearchResult *result = (SearchResult *)calloc(1, sizeof(*result));
     if (result) {
         result->generation = args->generation;
-        if (history_search(&args->app->history, args->query, args->direction,
+        if (history_search(&args->app->history, args->query, args->kind,
                            args->has_date ? &args->local_date : NULL,
                            &result->indices, &result->count,
                            args->app->search_cancel)) {
@@ -216,16 +216,19 @@ static unsigned __stdcall search_worker(void *parameter) {
         }
     }
     free(args->query);
-    free(args->direction);
     free(args);
     return 0;
 }
 
-static const wchar_t *selected_direction_filter(const App *app) {
+static HistoryKindFilter selected_kind_filter(const App *app) {
     int selected = (int)SendMessageW(app->direction_combo, CB_GETCURSEL, 0, 0);
-    if (selected == 1) return L"ZH→EN";
-    if (selected == 2) return L"EN→ZH";
-    return NULL;
+    switch (selected) {
+        case 1: return HISTORY_KIND_ZH_EN;
+        case 2: return HISTORY_KIND_ZH_EN_WORD;
+        case 3: return HISTORY_KIND_EN_ZH;
+        case 4: return HISTORY_KIND_EN_ZH_WORD;
+        default: return HISTORY_KIND_ALL;
+    }
 }
 
 static bool date_filter_checked(const App *app) {
@@ -260,7 +263,7 @@ static void apply_history_filter(App *app, size_t *indices, size_t count) {
 
 static void begin_search(App *app) {
     wchar_t *query = tt_get_window_text(app->search);
-    const wchar_t *direction = selected_direction_filter(app);
+    HistoryKindFilter kind = selected_kind_filter(app);
     SYSTEMTIME date;
     bool has_date = selected_date_filter(app, &date);
     SearchArgs *args;
@@ -269,7 +272,7 @@ static void begin_search(App *app) {
     tt_trim_wide_in_place(query);
     cancel_search(app);
     ++app->search_generation;
-    if (!query[0] && !direction && !has_date) {
+    if (!query[0] && kind == HISTORY_KIND_ALL && !has_date) {
         free(app->visible_indices);
         app->visible_indices = NULL;
         app->visible_count = 0;
@@ -282,7 +285,7 @@ static void begin_search(App *app) {
     if (!query[0]) {
         size_t *matches = NULL;
         size_t count = 0;
-        if (history_search(&app->history, L"", direction,
+        if (history_search(&app->history, L"", kind,
                            has_date ? &date : NULL, &matches, &count, NULL)) {
             apply_history_filter(app, matches, count);
             {
@@ -309,21 +312,13 @@ static void begin_search(App *app) {
     args->app = app;
     args->generation = app->search_generation;
     args->query = query;
-    args->direction = direction ? tt_wcsdup(direction) : NULL;
+    args->kind = kind;
     args->has_date = has_date;
     args->local_date = date;
-    if (direction && !args->direction) {
-        free(args->query);
-        free(args);
-        CloseHandle(app->search_cancel);
-        app->search_cancel = NULL;
-        return;
-    }
     set_status(app, L"Searching history...");
     thread = _beginthreadex(NULL, 0, search_worker, args, 0, NULL);
     if (!thread) {
         free(args->query);
-        free(args->direction);
         free(args);
         CloseHandle(app->search_cancel);
         app->search_cancel = NULL;
@@ -383,7 +378,7 @@ static void layout_controls(App *app) {
     right_width = width - right_x;
 
     {
-        int combo_width = scale_value(app, 64);
+        int combo_width = scale_value(app, 78);
         int check_width = scale_value(app, 16);
         int date_width = scale_value(app, 88);
         int filter_gap = scale_value(app, 4);
@@ -705,9 +700,13 @@ static bool create_controls(App *app) {
     SendMessageW(app->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"All");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH→EN");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH(W)→EN");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN→ZH");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN(W)→ZH");
     SendMessageW(app->direction_combo, CB_SETCURSEL, 0, 0);
-    SendMessageW(app->direction_combo, CB_SETMINVISIBLE, 3, 0);
+    SendMessageW(app->direction_combo, CB_SETMINVISIBLE, 5, 0);
+    SendMessageW(app->direction_combo, CB_SETDROPPEDWIDTH,
+                 (WPARAM)scale_value(app, 100), 0);
     SendMessageW(app->date_enable, BM_SETCHECK, BST_UNCHECKED, 0);
     EnableWindow(app->date_picker, FALSE);
     if (app->input_font) {
@@ -724,7 +723,7 @@ static bool create_controls(App *app) {
         column.cx = scale_value(app, 126);
         ListView_InsertColumn(app->history_list, 0, &column);
         column.pszText = L"Direction";
-        column.cx = scale_value(app, 68);
+        column.cx = scale_value(app, 86);
         ListView_InsertColumn(app->history_list, 1, &column);
         column.pszText = L"Source";
         column.cx = scale_value(app, 260);
@@ -758,6 +757,7 @@ static LRESULT handle_notify(App *app, NMHDR *header) {
             if (index != SIZE_MAX && (info->item.mask & LVIF_TEXT)) {
                 const HistoryIndexEntry *entry = &app->history.entries[index];
                 wchar_t time_text[32];
+                wchar_t direction_text[16];
                 const wchar_t *text = L"";
                 if (info->item.iSubItem == 0) {
                     SYSTEMTIME now_utc;
@@ -766,7 +766,9 @@ static LRESULT handle_notify(App *app, NMHDR *header) {
                                                 time_text, _countof(time_text));
                     text = time_text;
                 } else if (info->item.iSubItem == 1) {
-                    text = entry->direction;
+                    history_format_direction(entry, direction_text,
+                                            _countof(direction_text));
+                    text = direction_text;
                 } else if (info->item.iSubItem == 2) {
                     text = entry->preview;
                 }

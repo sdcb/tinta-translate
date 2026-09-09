@@ -110,6 +110,11 @@ static bool index_json_line(HistoryStore *store, const char *line,
     copy_json_wide(entry->created, _countof(entry->created), root, "created_utc");
     copy_json_wide(entry->direction, _countof(entry->direction), root, "direction");
     copy_json_wide(entry->preview, _countof(entry->preview), root, "source");
+    {
+        wchar_t mode_key[16];
+        copy_json_wide(mode_key, _countof(mode_key), root, "input_mode");
+        entry->has_mode = translation_mode_parse(mode_key, &entry->mode);
+    }
     make_preview(entry->preview);
     if (!entry->id[0]) {
         cJSON_Delete(root);
@@ -572,18 +577,57 @@ static bool append_match(size_t **result, size_t *count, size_t *capacity,
     return true;
 }
 
+void history_format_direction(const HistoryIndexEntry *entry,
+                              wchar_t *buffer, size_t count) {
+    if (!buffer || count == 0) return;
+    buffer[0] = L'\0';
+    if (!entry) return;
+    if (entry->has_mode && entry->mode == TRANSLATION_ZH_TERM) {
+        wcsncpy_s(buffer, count, L"ZH(W)→EN", _TRUNCATE);
+        return;
+    }
+    if (entry->has_mode && entry->mode == TRANSLATION_EN_TERM) {
+        wcsncpy_s(buffer, count, L"EN(W)→ZH", _TRUNCATE);
+        return;
+    }
+    wcsncpy_s(buffer, count, entry->direction, _TRUNCATE);
+}
+
+static bool entry_matches_kind(const HistoryIndexEntry *entry,
+                               HistoryKindFilter kind) {
+    bool zh_en = wcscmp(entry->direction, L"ZH→EN") == 0;
+    bool en_zh = wcscmp(entry->direction, L"EN→ZH") == 0;
+    switch (kind) {
+        case HISTORY_KIND_ALL:
+            return true;
+        case HISTORY_KIND_ZH_EN:
+            return zh_en &&
+                   (!entry->has_mode || entry->mode == TRANSLATION_ZH_TEXT);
+        case HISTORY_KIND_ZH_EN_WORD:
+            return zh_en &&
+                   (!entry->has_mode || entry->mode == TRANSLATION_ZH_TERM);
+        case HISTORY_KIND_EN_ZH:
+            return en_zh &&
+                   (!entry->has_mode || entry->mode == TRANSLATION_EN_TEXT);
+        case HISTORY_KIND_EN_ZH_WORD:
+            return en_zh &&
+                   (!entry->has_mode || entry->mode == TRANSLATION_EN_TERM);
+        default:
+            return false;
+    }
+}
+
 static bool entry_matches_filters(const HistoryIndexEntry *entry,
-                                  const wchar_t *direction,
+                                  HistoryKindFilter kind,
                                   const SYSTEMTIME *local_date) {
-    if (direction && direction[0] && wcscmp(entry->direction, direction) != 0)
-        return false;
+    if (!entry_matches_kind(entry, kind)) return false;
     if (local_date && !history_matches_local_date(entry->created, local_date))
         return false;
     return true;
 }
 
 bool history_search(const HistoryStore *store, const wchar_t *query,
-                    const wchar_t *direction, const SYSTEMTIME *local_date,
+                    HistoryKindFilter kind, const SYSTEMTIME *local_date,
                     size_t **matches, size_t *match_count, HANDLE cancel_event) {
     FILE *file = NULL;
     size_t *result = NULL;
@@ -602,7 +646,7 @@ bool history_search(const HistoryStore *store, const wchar_t *query,
                 ok = false;
                 break;
             }
-            if (!entry_matches_filters(&store->entries[index], direction,
+            if (!entry_matches_filters(&store->entries[index], kind,
                                        local_date)) {
                 continue;
             }
@@ -643,7 +687,7 @@ bool history_search(const HistoryStore *store, const wchar_t *query,
             continue;
         }
         if (index >= store->count ||
-            !entry_matches_filters(&store->entries[index], direction,
+            !entry_matches_filters(&store->entries[index], kind,
                                    local_date)) {
             cJSON_Delete(root);
             ++index;
