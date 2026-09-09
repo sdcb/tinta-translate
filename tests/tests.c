@@ -38,6 +38,34 @@ int wmain(void) {
     CHECK(!tt_contains_han(L"plain English"));
     CHECK(tt_wcs_contains_i(L"Hello World", L"world"));
 
+    {
+        SYSTEMTIME now;
+        SYSTEMTIME local;
+        wchar_t display[32];
+        memset(&now, 0, sizeof(now));
+        now.wYear = 2026;
+        now.wMonth = 9;
+        now.wDay = 9;
+        now.wHour = 12;
+        now.wMinute = 30;
+        now.wSecond = 0;
+        CHECK(history_parse_created_utc(L"2026-09-09 12:29:20Z", &local));
+        CHECK(local.wMinute == 29);
+        history_format_display_time(L"2026-09-09 12:29:40Z", &now, display,
+                                    _countof(display));
+        CHECK(wcscmp(display, L"<1 min") == 0);
+        history_format_display_time(L"2026-09-09 12:25:00Z", &now, display,
+                                    _countof(display));
+        CHECK(wcscmp(display, L"5 min") == 0);
+        history_format_display_time(L"2026-09-09 11:30:00Z", &now, display,
+                                    _countof(display));
+        CHECK(wcslen(display) == 19 && wcschr(display, L'Z') == NULL);
+        CHECK(history_created_to_local(L"2026-09-09 12:00:00Z", &local));
+        CHECK(history_matches_local_date(L"2026-09-09 12:00:00Z", &local));
+        local.wDay = (WORD)(local.wDay == 1 ? 2 : local.wDay - 1);
+        CHECK(!history_matches_local_date(L"2026-09-09 12:00:00Z", &local));
+    }
+
     CHECK(translation_detect_mode(L"你好") == TRANSLATION_ZH_TERM);
     CHECK(translation_detect_mode(L"中华人民共和国") == TRANSLATION_ZH_TERM);
     CHECK(translation_detect_mode(L"中华人民共和国万岁") == TRANSLATION_ZH_TEXT);
@@ -120,7 +148,8 @@ int wmain(void) {
     CHECK(record.stats.finished_ms == 1900.0);
     CHECK(record.has_mode && record.mode == TRANSLATION_ZH_TERM);
     history_record_free(&record);
-    CHECK(history_search(&history, L"hello", &matches, &match_count, NULL));
+    CHECK(history_search(&history, L"hello", NULL, NULL, &matches,
+                         &match_count, NULL));
     CHECK(match_count == 1 && matches[0] == 0);
     free(matches);
     CHECK(_wfopen_s(&file, history.path, L"ab") == 0);
@@ -130,6 +159,22 @@ int wmain(void) {
     CHECK(history_append(&history, L"EN→ZH", L"test-model",
                           L"world", L"世界", TRANSLATION_EN_TERM, NULL));
     CHECK(history_reload(&history) && history.count == 2);
+    CHECK(history_search(&history, L"", L"ZH→EN", NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 1 && matches[0] == 0);
+    free(matches);
+    CHECK(history_search(&history, L"", L"EN→ZH", NULL, &matches,
+                         &match_count, NULL));
+    CHECK(match_count == 1 && matches[0] == 1);
+    free(matches);
+    {
+        SYSTEMTIME local;
+        CHECK(history_created_to_local(history.entries[0].created, &local));
+        CHECK(history_search(&history, L"", NULL, &local, &matches,
+                             &match_count, NULL));
+        CHECK(match_count >= 1);
+        free(matches);
+    }
     CHECK(history_delete(&history, 0));
     CHECK(history.count == 1);
     CHECK(history_load_record(&history, 0, &record));

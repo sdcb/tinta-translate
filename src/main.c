@@ -18,6 +18,7 @@
 #define WM_APP_OPEN_SETTINGS (WM_APP + 1)
 #define WM_APP_SEARCH_DONE   (WM_APP + 2)
 #define SEARCH_TIMER 1
+#define HISTORY_CLOCK_TIMER 2
 #define SPLITTER_GAP 3
 #define SPLITTER_HIT 6
 #define OUTPUT_REASONING_THEME TINTA_THEME_PAPER
@@ -35,11 +36,17 @@ typedef struct SearchArgs {
     App *app;
     unsigned generation;
     wchar_t *query;
+    wchar_t *direction;
+    bool has_date;
+    SYSTEMTIME local_date;
 } SearchArgs;
 
 struct App {
     HWND window;
     HWND search;
+    HWND direction_combo;
+    HWND date_enable;
+    HWND date_picker;
     HWND history_list;
     HWND delete_button;
     HWND clear_button;
@@ -49,7 +56,6 @@ struct App {
     HWND output;
     HWND status;
     HFONT font;
-    HFONT search_font;
     HFONT input_font;
     int dpi;
     int left_width;
@@ -196,7 +202,8 @@ static unsigned __stdcall search_worker(void *parameter) {
     SearchResult *result = (SearchResult *)calloc(1, sizeof(*result));
     if (result) {
         result->generation = args->generation;
-        if (history_search(&args->app->history, args->query,
+        if (history_search(&args->app->history, args->query, args->direction,
+                           args->has_date ? &args->local_date : NULL,
                            &result->indices, &result->count,
                            args->app->search_cancel)) {
             if (!PostMessageW(args->app->window, WM_APP_SEARCH_DONE, 0,
@@ -209,19 +216,60 @@ static unsigned __stdcall search_worker(void *parameter) {
         }
     }
     free(args->query);
+    free(args->direction);
     free(args);
     return 0;
 }
 
+static const wchar_t *selected_direction_filter(const App *app) {
+    int selected = (int)SendMessageW(app->direction_combo, CB_GETCURSEL, 0, 0);
+    if (selected == 1) return L"ZH→EN";
+    if (selected == 2) return L"EN→ZH";
+    return NULL;
+}
+
+static bool date_filter_checked(const App *app) {
+    return app->date_enable &&
+           SendMessageW(app->date_enable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+static bool selected_date_filter(const App *app, SYSTEMTIME *date) {
+    if (!date_filter_checked(app) || !app->date_picker || !date) return false;
+    memset(date, 0, sizeof(*date));
+    if (DateTime_GetSystemtime(app->date_picker, date) != GDT_VALID)
+        return false;
+    date->wHour = 0;
+    date->wMinute = 0;
+    date->wSecond = 0;
+    date->wMilliseconds = 0;
+    return true;
+}
+
+static void sync_date_picker_enabled(App *app, bool running) {
+    EnableWindow(app->date_enable, !running);
+    EnableWindow(app->date_picker, !running && date_filter_checked(app));
+}
+
+static void apply_history_filter(App *app, size_t *indices, size_t count) {
+    free(app->visible_indices);
+    app->visible_indices = indices;
+    app->visible_count = count;
+    app->filter_active = true;
+    refresh_history_list(app);
+}
+
 static void begin_search(App *app) {
     wchar_t *query = tt_get_window_text(app->search);
+    const wchar_t *direction = selected_direction_filter(app);
+    SYSTEMTIME date;
+    bool has_date = selected_date_filter(app, &date);
     SearchArgs *args;
     uintptr_t thread;
     if (!query) return;
     tt_trim_wide_in_place(query);
     cancel_search(app);
     ++app->search_generation;
-    if (!query[0]) {
+    if (!query[0] && !direction && !has_date) {
         free(app->visible_indices);
         app->visible_indices = NULL;
         app->visible_count = 0;
@@ -229,6 +277,24 @@ static void begin_search(App *app) {
         free(query);
         refresh_history_list(app);
         set_status(app, L"Ready");
+        return;
+    }
+    if (!query[0]) {
+        size_t *matches = NULL;
+        size_t count = 0;
+        if (history_search(&app->history, L"", direction,
+                           has_date ? &date : NULL, &matches, &count, NULL)) {
+            apply_history_filter(app, matches, count);
+            {
+                wchar_t status[80];
+                _snwprintf_s(status, _countof(status), _TRUNCATE,
+                             L"%zu history item(s) found.", count);
+                set_status(app, status);
+            }
+        } else {
+            free(matches);
+        }
+        free(query);
         return;
     }
     args = (SearchArgs *)calloc(1, sizeof(*args));
@@ -243,10 +309,21 @@ static void begin_search(App *app) {
     args->app = app;
     args->generation = app->search_generation;
     args->query = query;
+    args->direction = direction ? tt_wcsdup(direction) : NULL;
+    args->has_date = has_date;
+    args->local_date = date;
+    if (direction && !args->direction) {
+        free(args->query);
+        free(args);
+        CloseHandle(app->search_cancel);
+        app->search_cancel = NULL;
+        return;
+    }
     set_status(app, L"Searching history...");
     thread = _beginthreadex(NULL, 0, search_worker, args, 0, NULL);
     if (!thread) {
         free(args->query);
+        free(args->direction);
         free(args);
         CloseHandle(app->search_cancel);
         app->search_cancel = NULL;
@@ -297,16 +374,46 @@ static void layout_controls(App *app) {
     }
     work_height = height - status_height;
     left = app->left_width;
-    if (left < scale_value(app, 190)) left = scale_value(app, 190);
+    if (left < scale_value(app, 320)) left = scale_value(app, 320);
     if (left > width - scale_value(app, 390)) left = width - scale_value(app, 390);
-    if (left < scale_value(app, 120)) left = scale_value(app, 120);
+    if (left < scale_value(app, 320)) left = scale_value(app, 320);
     app->left_width = left;
     left_content_right = left - splitter_gap;
     right_x = left + splitter_gap;
     right_width = width - right_x;
 
-    MoveWindow(app->search, margin, margin,
-               left_content_right - margin, row_height, TRUE);
+    {
+        int combo_width = scale_value(app, 64);
+        int check_width = scale_value(app, 16);
+        int date_width = scale_value(app, 88);
+        int filter_gap = scale_value(app, 4);
+        int filter_height = (int)SendMessageW(app->direction_combo,
+            CB_GETITEMHEIGHT, (WPARAM)-1, 0) + GetSystemMetrics(SM_CYEDGE) * 2;
+        int search_width;
+        int search_min = scale_value(app, 80);
+        int x = margin;
+        if (filter_height < scale_value(app, 18))
+            filter_height = scale_value(app, 18);
+        if (filter_height > scale_value(app, 22))
+            filter_height = scale_value(app, 22);
+        search_width = left_content_right - margin - combo_width - check_width -
+                       date_width - filter_gap * 3;
+        if (search_width < search_min) search_width = search_min;
+        MoveWindow(app->search, x, margin, search_width, filter_height, TRUE);
+        x += search_width + filter_gap;
+        MoveWindow(app->direction_combo, x, margin, combo_width, filter_height,
+                   TRUE);
+        x += combo_width + filter_gap;
+        MoveWindow(app->date_enable, x, margin, check_width, filter_height,
+                   TRUE);
+        x += check_width + filter_gap;
+        MoveWindow(app->date_picker, x, margin, date_width, filter_height,
+                   TRUE);
+        MoveWindow(app->history_list, margin, margin + filter_height + gap,
+                   left_content_right - margin,
+                   work_height - margin * 3 - filter_height - row_height - gap,
+                   TRUE);
+    }
     MoveWindow(app->delete_button, margin,
                work_height - margin - row_height,
                (left_content_right - margin * 2 - gap) / 2,
@@ -317,9 +424,6 @@ static void layout_controls(App *app) {
                work_height - margin - row_height,
                (left_content_right - margin * 2 - gap) / 2,
                row_height, TRUE);
-    MoveWindow(app->history_list, margin, margin + row_height + gap,
-               left_content_right - margin,
-               work_height - margin * 3 - row_height * 2 - gap, TRUE);
 
     MoveWindow(app->settings_button,
                width - margin - button_width, margin,
@@ -350,6 +454,8 @@ static void set_running_ui(App *app, bool running) {
     EnableWindow(app->delete_button, !running);
     EnableWindow(app->clear_button, !running);
     EnableWindow(app->search, !running);
+    EnableWindow(app->direction_combo, !running);
+    sync_date_picker_enabled(app, running);
 }
 
 static void show_settings(App *app) {
@@ -484,6 +590,9 @@ static void clear_history(App *app) {
     app->visible_count = 0;
     app->filter_active = false;
     SetWindowTextW(app->search, L"");
+    SendMessageW(app->direction_combo, CB_SETCURSEL, 0, 0);
+    SendMessageW(app->date_enable, BM_SETCHECK, BST_UNCHECKED, 0);
+    sync_date_picker_enabled(app, false);
     refresh_history_list(app);
     set_status(app, L"History cleared.");
 }
@@ -529,6 +638,15 @@ static bool create_controls(App *app) {
     app->search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_SEARCH, NULL, NULL);
+    app->direction_combo = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_DIRECTION, NULL, NULL);
+    app->date_enable = CreateWindowW(L"BUTTON", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_DATE_ENABLE, NULL, NULL);
+    app->date_picker = CreateWindowExW(0, DATETIMEPICK_CLASSW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | DTS_SHORTDATEFORMAT,
+        0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_DATE, NULL, NULL);
     app->history_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         list_style, 0, 0, 1, 1, app->window, (HMENU)IDC_HISTORY_LIST, NULL, NULL);
     app->delete_button = CreateWindowW(L"BUTTON", L"Delete",
@@ -555,7 +673,8 @@ static bool create_controls(App *app) {
     app->status = CreateWindowExW(0, STATUSCLASSNAMEW, L"Ready",
         WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
         0, 0, 1, 1, app->window, (HMENU)IDC_STATUS, NULL, NULL);
-    if (!app->search || !app->history_list || !app->delete_button ||
+    if (!app->search || !app->direction_combo || !app->date_enable ||
+        !app->date_picker || !app->history_list || !app->delete_button ||
         !app->clear_button || !app->input || !app->translate_button ||
         !app->settings_button || !app->output || !app->status) return false;
     app->font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -568,7 +687,6 @@ static bool create_controls(App *app) {
                 input_logfont.lfHeight -= increase;
             else
                 input_logfont.lfHeight += increase;
-            app->search_font = CreateFontIndirectW(&input_logfont);
             input_logfont.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
             wcsncpy_s(input_logfont.lfFaceName,
                 _countof(input_logfont.lfFaceName), L"Consolas", _TRUNCATE);
@@ -576,17 +694,22 @@ static bool create_controls(App *app) {
         }
     }
     {
-        HWND controls[] = {app->search, app->history_list, app->delete_button,
+        HWND controls[] = {app->search, app->direction_combo, app->date_enable,
+            app->date_picker, app->history_list, app->delete_button,
             app->clear_button, app->input, app->translate_button,
             app->settings_button, app->status};
         size_t i;
         for (i = 0; i < _countof(controls); ++i)
             SendMessageW(controls[i], WM_SETFONT, (WPARAM)app->font, TRUE);
     }
-    SendMessageW(app->search, EM_SETCUEBANNER, TRUE,
-                 (LPARAM)L"Search history...");
-    if (app->search_font)
-        SendMessageW(app->search, WM_SETFONT, (WPARAM)app->search_font, TRUE);
+    SendMessageW(app->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"All");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH→EN");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN→ZH");
+    SendMessageW(app->direction_combo, CB_SETCURSEL, 0, 0);
+    SendMessageW(app->direction_combo, CB_SETMINVISIBLE, 3, 0);
+    SendMessageW(app->date_enable, BM_SETCHECK, BST_UNCHECKED, 0);
+    EnableWindow(app->date_picker, FALSE);
     if (app->input_font) {
         SendMessageW(app->input, WM_SETFONT, (WPARAM)app->input_font, TRUE);
     }
@@ -597,7 +720,7 @@ static bool create_controls(App *app) {
         LVCOLUMNW column;
         memset(&column, 0, sizeof(column));
         column.mask = LVCF_TEXT | LVCF_WIDTH;
-        column.pszText = L"Time (UTC)";
+        column.pszText = L"Time";
         column.cx = scale_value(app, 126);
         ListView_InsertColumn(app->history_list, 0, &column);
         column.pszText = L"Direction";
@@ -634,10 +757,19 @@ static LRESULT handle_notify(App *app, NMHDR *header) {
             size_t index = history_index_for_row(app, info->item.iItem);
             if (index != SIZE_MAX && (info->item.mask & LVIF_TEXT)) {
                 const HistoryIndexEntry *entry = &app->history.entries[index];
+                wchar_t time_text[32];
                 const wchar_t *text = L"";
-                if (info->item.iSubItem == 0) text = entry->created;
-                else if (info->item.iSubItem == 1) text = entry->direction;
-                else if (info->item.iSubItem == 2) text = entry->preview;
+                if (info->item.iSubItem == 0) {
+                    SYSTEMTIME now_utc;
+                    GetSystemTime(&now_utc);
+                    history_format_display_time(entry->created, &now_utc,
+                                                time_text, _countof(time_text));
+                    text = time_text;
+                } else if (info->item.iSubItem == 1) {
+                    text = entry->direction;
+                } else if (info->item.iSubItem == 2) {
+                    text = entry->preview;
+                }
                 wcsncpy_s(info->item.pszText, (size_t)info->item.cchTextMax,
                           text, _TRUNCATE);
             }
@@ -662,6 +794,11 @@ static LRESULT handle_notify(App *app, NMHDR *header) {
             return 0;
         }
     }
+    if (header->hwndFrom == app->date_picker &&
+        header->code == DTN_DATETIMECHANGE) {
+        begin_search(app);
+        return 0;
+    }
     if (header->hwndFrom == app->output &&
         header->code == TMN_LINKACTIVATE) {
         const TintaLinkNotify *link = (const TintaLinkNotify *)header;
@@ -684,6 +821,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
     switch (message) {
         case WM_CREATE:
             if (!create_controls(app)) return -1;
+            SetTimer(window, HISTORY_CLOCK_TIMER, 30000, NULL);
             refresh_history_list(app);
             if (!config_is_complete(&app->config))
                 PostMessageW(window, WM_APP_OPEN_SETTINGS, 0, 0);
@@ -696,7 +834,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO *info = (MINMAXINFO *)lparam;
-            info->ptMinTrackSize.x = scale_value(app, 760);
+            info->ptMinTrackSize.x = scale_value(app, 820);
             info->ptMinTrackSize.y = scale_value(app, 520);
             return 0;
         }
@@ -720,12 +858,26 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                         SetTimer(window, SEARCH_TIMER, 300, NULL);
                     }
                     return 0;
+                case IDC_HISTORY_DIRECTION:
+                    if (HIWORD(wparam) == CBN_SELCHANGE) begin_search(app);
+                    return 0;
+                case IDC_HISTORY_DATE_ENABLE:
+                    if (HIWORD(wparam) == BN_CLICKED) {
+                        sync_date_picker_enabled(app, false);
+                        begin_search(app);
+                    }
+                    return 0;
             }
             break;
         case WM_TIMER:
             if (wparam == SEARCH_TIMER) {
                 KillTimer(window, SEARCH_TIMER);
                 begin_search(app);
+                return 0;
+            }
+            if (wparam == HISTORY_CLOCK_TIMER) {
+                if (app->history_list)
+                    InvalidateRect(app->history_list, NULL, FALSE);
                 return 0;
             }
             break;
@@ -735,12 +887,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             SearchResult *result = (SearchResult *)lparam;
             cancel_search(app);
             if (result->generation == app->search_generation) {
-                free(app->visible_indices);
-                app->visible_indices = result->indices;
-                app->visible_count = result->count;
-                app->filter_active = true;
+                apply_history_filter(app, result->indices, result->count);
                 result->indices = NULL;
-                refresh_history_list(app);
                 {
                     wchar_t status[80];
                     _snwprintf_s(status, _countof(status), _TRUNCATE,
@@ -932,7 +1080,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     screen = GetDC(NULL);
     app.dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
     if (screen) ReleaseDC(NULL, screen);
-    app.left_width = scale_value(&app, 280);
+    app.left_width = scale_value(&app, 340);
     app.input_height = scale_value(&app, 180);
     memset(&placement, 0, sizeof(placement));
     placement.length = sizeof(placement);
@@ -942,7 +1090,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
 
     controls.dwSize = sizeof(controls);
     controls.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES |
-                     ICC_BAR_CLASSES;
+                     ICC_BAR_CLASSES | ICC_DATE_CLASSES;
     InitCommonControlsEx(&controls);
     core_result = TintaCoreInitialize();
     if (FAILED(core_result)) {
@@ -997,7 +1145,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     }
     free(app.visible_indices);
     free(app.current_source);
-    if (app.search_font) DeleteObject(app.search_font);
     if (app.input_font) DeleteObject(app.input_font);
     history_free(&app.history);
     config_free(&app.config);

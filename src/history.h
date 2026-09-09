@@ -49,7 +49,15 @@ bool history_load_record(const HistoryStore *store, size_t index,
 void history_record_free(HistoryRecord *record);
 bool history_delete(HistoryStore *store, size_t index);
 bool history_clear(HistoryStore *store);
+bool history_parse_created_utc(const wchar_t *text, SYSTEMTIME *utc);
+bool history_created_to_local(const wchar_t *created_utc, SYSTEMTIME *local);
+void history_format_display_time(const wchar_t *created_utc,
+                                 const SYSTEMTIME *now_utc,
+                                 wchar_t *buffer, size_t count);
+bool history_matches_local_date(const wchar_t *created_utc,
+                                const SYSTEMTIME *local_date);
 bool history_search(const HistoryStore *store, const wchar_t *query,
+                    const wchar_t *direction, const SYSTEMTIME *local_date,
                     size_t **matches, size_t *match_count, HANDLE cancel_event);
 
 #endif

@@ -475,17 +475,150 @@ bool history_clear(HistoryStore *store) {
     return true;
 }
 
+bool history_parse_created_utc(const wchar_t *text, SYSTEMTIME *utc) {
+    unsigned year = 0;
+    unsigned month = 0;
+    unsigned day = 0;
+    unsigned hour = 0;
+    unsigned minute = 0;
+    unsigned second = 0;
+    if (!text || !utc) return false;
+    if (swscanf_s(text, L"%u-%u-%u %u:%u:%u",
+                  &year, &month, &day, &hour, &minute, &second) != 6) {
+        return false;
+    }
+    if (year < 1601 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59 || second > 59) {
+        return false;
+    }
+    memset(utc, 0, sizeof(*utc));
+    utc->wYear = (WORD)year;
+    utc->wMonth = (WORD)month;
+    utc->wDay = (WORD)day;
+    utc->wHour = (WORD)hour;
+    utc->wMinute = (WORD)minute;
+    utc->wSecond = (WORD)second;
+    return true;
+}
+
+bool history_created_to_local(const wchar_t *created_utc, SYSTEMTIME *local) {
+    SYSTEMTIME utc;
+    if (!history_parse_created_utc(created_utc, &utc)) return false;
+    return SystemTimeToTzSpecificLocalTime(NULL, &utc, local) != 0;
+}
+
+static bool systemtime_filetime(const SYSTEMTIME *time, ULARGE_INTEGER *value) {
+    FILETIME file_time;
+    if (!time || !value || !SystemTimeToFileTime(time, &file_time)) return false;
+    value->LowPart = file_time.dwLowDateTime;
+    value->HighPart = file_time.dwHighDateTime;
+    return true;
+}
+
+void history_format_display_time(const wchar_t *created_utc,
+                                 const SYSTEMTIME *now_utc,
+                                 wchar_t *buffer, size_t count) {
+    SYSTEMTIME created_utc_time;
+    SYSTEMTIME local;
+    ULARGE_INTEGER created_value;
+    ULARGE_INTEGER now_value;
+    if (!buffer || count == 0) return;
+    buffer[0] = L'\0';
+    if (!history_parse_created_utc(created_utc, &created_utc_time) ||
+        !history_created_to_local(created_utc, &local)) {
+        if (created_utc)
+            wcsncpy_s(buffer, count, created_utc, _TRUNCATE);
+        return;
+    }
+    if (now_utc && systemtime_filetime(&created_utc_time, &created_value) &&
+        systemtime_filetime(now_utc, &now_value) &&
+        now_value.QuadPart >= created_value.QuadPart) {
+        ULONGLONG age = now_value.QuadPart - created_value.QuadPart;
+        if (age < 36000000000ULL) {
+            ULONGLONG minutes = age / 600000000ULL;
+            if (minutes < 1)
+                wcsncpy_s(buffer, count, L"<1 min", _TRUNCATE);
+            else
+                _snwprintf_s(buffer, count, _TRUNCATE, L"%llu min",
+                             (unsigned long long)minutes);
+            return;
+        }
+    }
+    _snwprintf_s(buffer, count, _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u",
+                 local.wYear, local.wMonth, local.wDay,
+                 local.wHour, local.wMinute, local.wSecond);
+}
+
+bool history_matches_local_date(const wchar_t *created_utc,
+                                const SYSTEMTIME *local_date) {
+    SYSTEMTIME local;
+    if (!local_date || !history_created_to_local(created_utc, &local))
+        return false;
+    return local.wYear == local_date->wYear &&
+           local.wMonth == local_date->wMonth &&
+           local.wDay == local_date->wDay;
+}
+
+static bool append_match(size_t **result, size_t *count, size_t *capacity,
+                         size_t index) {
+    if (*count == *capacity) {
+        size_t next = *capacity ? *capacity * 2 : 256;
+        size_t *grown = (size_t *)realloc(*result, next * sizeof(size_t));
+        if (!grown) return false;
+        *result = grown;
+        *capacity = next;
+    }
+    (*result)[(*count)++] = index;
+    return true;
+}
+
+static bool entry_matches_filters(const HistoryIndexEntry *entry,
+                                  const wchar_t *direction,
+                                  const SYSTEMTIME *local_date) {
+    if (direction && direction[0] && wcscmp(entry->direction, direction) != 0)
+        return false;
+    if (local_date && !history_matches_local_date(entry->created, local_date))
+        return false;
+    return true;
+}
+
 bool history_search(const HistoryStore *store, const wchar_t *query,
+                    const wchar_t *direction, const SYSTEMTIME *local_date,
                     size_t **matches, size_t *match_count, HANDLE cancel_event) {
     FILE *file = NULL;
     size_t *result = NULL;
     size_t count = 0;
     size_t capacity = 0;
     size_t index = 0;
+    bool need_text = query && query[0];
     bool ok = true;
-    if (!matches || !match_count || !store || !query) return false;
+    if (!matches || !match_count || !store) return false;
     *matches = NULL;
     *match_count = 0;
+    if (!need_text) {
+        for (index = 0; index < store->count; ++index) {
+            if (cancel_event &&
+                WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0) {
+                ok = false;
+                break;
+            }
+            if (!entry_matches_filters(&store->entries[index], direction,
+                                       local_date)) {
+                continue;
+            }
+            if (!append_match(&result, &count, &capacity, index)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            free(result);
+            return false;
+        }
+        *matches = result;
+        *match_count = count;
+        return true;
+    }
     if (_wfopen_s(&file, store->path, L"rb") != 0) return false;
     for (;;) {
         uint32_t length = 0;
@@ -509,6 +642,13 @@ bool history_search(const HistoryStore *store, const wchar_t *query,
             cJSON_Delete(root);
             continue;
         }
+        if (index >= store->count ||
+            !entry_matches_filters(&store->entries[index], direction,
+                                   local_date)) {
+            cJSON_Delete(root);
+            ++index;
+            continue;
+        }
         source = json_string_dup(root, "source");
         markdown = json_string_dup(root, "result_markdown");
         matched = tt_wcs_contains_i(source, query) ||
@@ -516,18 +656,9 @@ bool history_search(const HistoryStore *store, const wchar_t *query,
         free(source);
         free(markdown);
         cJSON_Delete(root);
-        if (matched) {
-            if (count == capacity) {
-                size_t next = capacity ? capacity * 2 : 256;
-                size_t *grown = (size_t *)realloc(result, next * sizeof(size_t));
-                if (!grown) {
-                    ok = false;
-                    break;
-                }
-                result = grown;
-                capacity = next;
-            }
-            result[count++] = index;
+        if (matched && !append_match(&result, &count, &capacity, index)) {
+            ok = false;
+            break;
         }
         ++index;
     }
