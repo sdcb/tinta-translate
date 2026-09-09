@@ -88,9 +88,11 @@ int wmain(void) {
     free(prompt);
     prompt = translation_build_system_prompt(TRANSLATION_ZH_TERM);
     CHECK(prompt && wcsstr(prompt, L"Chinese word or short expression") != NULL);
+    CHECK(wcsstr(prompt, L"General American IPA") != NULL);
     free(prompt);
     prompt = translation_build_system_prompt(TRANSLATION_EN_TERM);
     CHECK(prompt && wcsstr(prompt, L"English word or short expression") != NULL);
+    CHECK(wcsstr(prompt, L"General American IPA") != NULL);
     free(prompt);
     prompt = translation_build_system_prompt(TRANSLATION_EN_TEXT);
     CHECK(prompt && wcsstr(prompt, L"Translate the English sentence") != NULL);

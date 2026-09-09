@@ -13,9 +13,10 @@ static const wchar_t COMMON_PROMPT[] =
 
 static const wchar_t ZH_TERM_PROMPT[] =
     L"Task: The input is a Chinese word or short expression. Give its common "
-    L"English translations with parts of speech, then exactly five natural "
-    L"English example sentences. Put the Simplified Chinese translation "
-    L"immediately below each example.";
+    L"English translations with parts of speech and General American IPA "
+    L"for each English rendering, then exactly five natural English example "
+    L"sentences. Put the Simplified Chinese translation immediately below "
+    L"each example.";
 
 static const wchar_t ZH_TEXT_PROMPT[] =
     L"Task: Translate the Chinese sentence or paragraph into natural English. "
@@ -23,10 +24,11 @@ static const wchar_t ZH_TEXT_PROMPT[] =
     L"links, and other Markdown structure.";
 
 static const wchar_t EN_TERM_PROMPT[] =
-    L"Task: The input is an English word or short expression. Give its common "
-    L"Simplified Chinese meanings with parts of speech, then exactly five "
-    L"natural English example sentences. Put the Simplified Chinese "
-    L"translation immediately below each example.";
+    L"Task: The input is an English word or short expression. Give its "
+    L"General American IPA, then its common Simplified Chinese meanings "
+    L"with parts of speech, then exactly five natural English example "
+    L"sentences. Put the Simplified Chinese translation immediately below "
+    L"each example.";
 
 static const wchar_t EN_TEXT_PROMPT[] =
     L"Task: Translate the English sentence or paragraph into natural "
