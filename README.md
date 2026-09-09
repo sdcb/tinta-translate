@@ -24,9 +24,19 @@ is used only by the optional API smoke-test command shown below.
 
 ## Build
 
-Open an x64 developer command prompt, or initialize the compiler explicitly:
+Open an x64 developer command prompt, or initialize the compiler in the
+current shell.
+
+cmd:
 
     call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+
+PowerShell (`call` is a cmd builtin and is not available in pwsh):
+
+    & "C:\Program Files\Microsoft Visual Studio\18\Enterprise\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+Then configure and build with Visual Studio:
+
     cmake -S . -B build -G "Visual Studio 18 2026" -A x64
     cmake --build build --config Release --parallel
     ctest --test-dir build -C Release --output-on-failure
@@ -34,6 +44,17 @@ Open an x64 developer command prompt, or initialize the compiler explicitly:
 The standalone executable is:
 
     build\Release\tinta_translate.exe
+
+Or configure and build with Ninja (`ninja.exe` must be on PATH). Ninja is
+single-config, so the build type is set at configure time:
+
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build build --parallel
+    ctest --test-dir build --output-on-failure
+
+The standalone executable is:
+
+    build\tinta_translate.exe
 
 GitHub Actions produces MSVC Release packages named `msvc-x64`, `msvc-x86`,
 and `msvc-arm64`, plus size-optimized MinGW packages named `mingw-x64` and
@@ -70,6 +91,10 @@ TT_TEST_API_KEY. A developer may populate those process variables from the
 ignored .env file and run:
 
     build\Release\tinta_translate_api_smoke.exe "hello"
+
+or, after a Ninja build:
+
+    build\tinta_translate_api_smoke.exe "hello"
 
 This test is not registered with CTest because it performs a billable external
 request.
