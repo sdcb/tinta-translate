@@ -9,12 +9,12 @@
 #endif
 #if TINTA_ENABLE_MATH
 #include "math_layout.h"
-#include "math_opentype.h"
 #include "tinta_math.h"
 #endif
 
 #include <ctype.h>
 #include <commdlg.h>
+#include <stddef.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -34,7 +34,36 @@ typedef struct InlineState {
     size_t line_run_start;
     size_t line_rect_start;
     size_t line_line_start;
+    bool allow_inline_images;
 } InlineState;
+
+typedef struct LayoutSnapshot {
+    size_t text_runs;
+    size_t rects;
+    size_t lines;
+    size_t paths;
+    size_t path_points;
+    size_t bitmaps;
+    size_t svgs;
+    size_t headings;
+    size_t code_blocks;
+    size_t mermaid_blocks;
+    size_t svg_blocks;
+    size_t details_blocks;
+    size_t horizontal_regions;
+    size_t doc_text;
+    float content_width;
+} LayoutSnapshot;
+
+typedef struct TintaLineBreakAnalysis {
+    IDWriteTextAnalysisSource source;
+    IDWriteTextAnalysisSink sink;
+    TintaIDWriteTextAnalysisSourceVtbl source_vtbl;
+    TintaIDWriteTextAnalysisSinkVtbl sink_vtbl;
+    const wchar_t *text;
+    UINT32 length;
+    TintaDWriteLineBreakpoint *breakpoints;
+} TintaLineBreakAnalysis;
 
 typedef struct InlineStyle {
     IDWriteTextFormat *format;
@@ -90,6 +119,8 @@ static IDWriteTextFormat *inline_small_code_format(
     return app->small_code_format ? app->small_code_format : app->small_format;
 }
 static float code_header_height(const TintaApp *app) { return scale(app, 32); }
+static RECT fit_button_rect(const TintaApp *app, float left, float top,
+                            float right);
 static float viewport_x(const TintaApp *app) { (void)app; return 0; }
 static float viewport_width(const TintaApp *app) {
     return (float)app->width;
@@ -701,6 +732,11 @@ void tinta_layout_clear(TintaApp *app) {
     tinta_vec_clear(&app->svg_blocks); tinta_vec_clear(&app->details_blocks);
     tinta_str16_clear(&app->doc_text);
     tinta_vec_clear(&app->horizontal_regions);
+    for (i = 0; i < app->fit_states.len; i++) {
+        TintaFitState *state = TINTA_VEC_PTR(TintaFitState, app->fit_states, i);
+        state->candidate = false;
+        memset(&state->button, 0, sizeof(state->button));
+    }
     app->active_horizontal_region = SIZE_MAX;
     app->hovered_horizontal_region = -1;
     app->dragging_horizontal_region = -1;
@@ -753,6 +789,296 @@ static void restore_scroll_anchor(TintaApp *app, bool layout_complete) {
     } else if (layout_complete) {
         app->scroll_anchor_pending = false;
     }
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_query_interface(
+        IDWriteTextAnalysisSource *self, REFIID iid, void **object) {
+    TintaLineBreakAnalysis *analysis = (TintaLineBreakAnalysis *)self;
+    if (!object) return E_POINTER;
+    if (IsEqualIID(iid, &TINTA_IID_IUNKNOWN) ||
+        IsEqualIID(iid, &TINTA_IID_IDWRITE_TEXT_ANALYSIS_SOURCE)) {
+        *object = &analysis->source;
+        return S_OK;
+    }
+    if (IsEqualIID(iid, &TINTA_IID_IDWRITE_TEXT_ANALYSIS_SINK)) {
+        *object = &analysis->sink;
+        return S_OK;
+    }
+    *object = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE line_break_add_ref(IDWriteTextAnalysisSource *self) {
+    (void)self;
+    return 2;
+}
+
+static ULONG STDMETHODCALLTYPE line_break_release(IDWriteTextAnalysisSource *self) {
+    (void)self;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_text_at(
+        IDWriteTextAnalysisSource *self, UINT32 position,
+        const WCHAR **text, UINT32 *text_length) {
+    TintaLineBreakAnalysis *analysis = (TintaLineBreakAnalysis *)self;
+    if (position >= analysis->length) {
+        *text = NULL;
+        *text_length = 0;
+        return S_OK;
+    }
+    *text = analysis->text + position;
+    *text_length = analysis->length - position;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_text_before(
+        IDWriteTextAnalysisSource *self, UINT32 position,
+        const WCHAR **text, UINT32 *text_length) {
+    TintaLineBreakAnalysis *analysis = (TintaLineBreakAnalysis *)self;
+    if (position == 0 || position > analysis->length) {
+        *text = NULL;
+        *text_length = 0;
+        return S_OK;
+    }
+    *text = analysis->text;
+    *text_length = position;
+    return S_OK;
+}
+
+static TintaDWriteReadingDirection STDMETHODCALLTYPE line_break_direction(
+        IDWriteTextAnalysisSource *self) {
+    (void)self;
+    return TINTA_DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_locale(
+        IDWriteTextAnalysisSource *self, UINT32 position, UINT32 *text_length,
+        const WCHAR **locale_name) {
+    TintaLineBreakAnalysis *analysis = (TintaLineBreakAnalysis *)self;
+    (void)position;
+    *locale_name = L"en-us";
+    *text_length = analysis->length - position;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_number_sub(
+        IDWriteTextAnalysisSource *self, UINT32 position, UINT32 *text_length,
+        void **substitution) {
+    TintaLineBreakAnalysis *analysis = (TintaLineBreakAnalysis *)self;
+    (void)position;
+    *substitution = NULL;
+    *text_length = analysis->length - position;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_sink_query_interface(
+        IDWriteTextAnalysisSink *self, REFIID iid, void **object) {
+    TintaLineBreakAnalysis *analysis =
+        (TintaLineBreakAnalysis *)((char *)self -
+            offsetof(TintaLineBreakAnalysis, sink));
+    return line_break_query_interface(&analysis->source, iid, object);
+}
+
+static ULONG STDMETHODCALLTYPE line_break_sink_add_ref(
+        IDWriteTextAnalysisSink *self) {
+    (void)self;
+    return 2;
+}
+
+static ULONG STDMETHODCALLTYPE line_break_sink_release(
+        IDWriteTextAnalysisSink *self) {
+    (void)self;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_set_script(
+        IDWriteTextAnalysisSink *self, UINT32 position, UINT32 length,
+        const void *analysis) {
+    (void)self; (void)position; (void)length; (void)analysis;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_set_breakpoints(
+        IDWriteTextAnalysisSink *self, UINT32 position, UINT32 length,
+        const TintaDWriteLineBreakpoint *breakpoints) {
+    TintaLineBreakAnalysis *analysis =
+        (TintaLineBreakAnalysis *)((char *)self -
+            offsetof(TintaLineBreakAnalysis, sink));
+    UINT32 i;
+    if (!analysis->breakpoints) return S_OK;
+    for (i = 0; i < length && position + i < analysis->length; i++)
+        analysis->breakpoints[position + i] = breakpoints[i];
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_set_bidi(
+        IDWriteTextAnalysisSink *self, UINT32 a, UINT32 b, UINT8 c, UINT8 d) {
+    (void)self; (void)a; (void)b; (void)c; (void)d;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE line_break_set_number(
+        IDWriteTextAnalysisSink *self, UINT32 a, UINT32 b, void *c) {
+    (void)self; (void)a; (void)b; (void)c;
+    return S_OK;
+}
+
+static bool analyze_break_opportunities(TintaApp *app, const wchar_t *text,
+                                        size_t length, bool *can_break) {
+    TintaLineBreakAnalysis analysis;
+    TintaDWriteLineBreakpoint *breakpoints = NULL;
+    size_t i;
+    bool simple = true;
+    size_t token_len = 0;
+    if (!can_break) return false;
+    memset(can_break, 0, (length + 1) * sizeof(*can_break));
+    if (!length) return true;
+    can_break[length] = true;
+    for (i = 0; i < length; i++) {
+        if (text[i] >= 0x80) { simple = false; break; }
+        if (text[i] == L' ') token_len = 0;
+        else if (++token_len > 60) { simple = false; break; }
+    }
+    if (simple) {
+        for (i = 1; i < length; i++)
+            if (text[i - 1] == L' ') can_break[i] = true;
+        return true;
+    }
+    if (!app->text_analyzer) {
+        for (i = 1; i < length; i++)
+            if (text[i - 1] == L' ') can_break[i] = true;
+        return true;
+    }
+    breakpoints = (TintaDWriteLineBreakpoint *)calloc(
+        length, sizeof(*breakpoints));
+    if (!breakpoints) return false;
+    memset(&analysis, 0, sizeof(analysis));
+    analysis.source.lpVtbl = &analysis.source_vtbl;
+    analysis.sink.lpVtbl = &analysis.sink_vtbl;
+    analysis.source_vtbl.QueryInterface = line_break_query_interface;
+    analysis.source_vtbl.AddRef = line_break_add_ref;
+    analysis.source_vtbl.Release = line_break_release;
+    analysis.source_vtbl.GetTextAtPosition = line_break_text_at;
+    analysis.source_vtbl.GetTextBeforePosition = line_break_text_before;
+    analysis.source_vtbl.GetParagraphReadingDirection = line_break_direction;
+    analysis.source_vtbl.GetLocaleName = line_break_locale;
+    analysis.source_vtbl.GetNumberSubstitution = line_break_number_sub;
+    analysis.sink_vtbl.QueryInterface = line_break_sink_query_interface;
+    analysis.sink_vtbl.AddRef = line_break_sink_add_ref;
+    analysis.sink_vtbl.Release = line_break_sink_release;
+    analysis.sink_vtbl.SetScriptAnalysis = line_break_set_script;
+    analysis.sink_vtbl.SetLineBreakpoints = line_break_set_breakpoints;
+    analysis.sink_vtbl.SetBidiLevel = line_break_set_bidi;
+    analysis.sink_vtbl.SetNumberSubstitution = line_break_set_number;
+    analysis.text = text;
+    analysis.length = (UINT32)length;
+    analysis.breakpoints = breakpoints;
+    if (SUCCEEDED(app->text_analyzer->lpVtbl->AnalyzeLineBreakpoints(
+            app->text_analyzer, &analysis.source,
+            0, (UINT32)length, &analysis.sink))) {
+        for (i = 1; i < length; i++) {
+            UINT8 after = breakpoints[i - 1].breakConditionAfter;
+            can_break[i] =
+                after == TINTA_DWRITE_BREAK_CONDITION_CAN_BREAK ||
+                after == TINTA_DWRITE_BREAK_CONDITION_MUST_BREAK;
+        }
+    } else {
+        for (i = 1; i < length; i++)
+            if (text[i - 1] == L' ') can_break[i] = true;
+    }
+    free(breakpoints);
+    return true;
+}
+
+static uint32_t theme_inline_code_color(const TintaTheme *theme) {
+    return theme->inline_code ? theme->inline_code : theme->code;
+}
+
+static TintaFitState *fit_state(TintaApp *app, TintaHorizontalRegionKind kind,
+                                size_t source_offset, size_t ordinal,
+                                bool create) {
+    size_t i;
+    for (i = 0; i < app->fit_states.len; i++) {
+        TintaFitState *state = TINTA_VEC_PTR(TintaFitState, app->fit_states, i);
+        if (state->kind == kind && state->source_offset == source_offset &&
+            state->ordinal == ordinal)
+            return state;
+    }
+    if (create) {
+        TintaFitState state;
+        memset(&state, 0, sizeof(state));
+        state.kind = kind;
+        state.source_offset = source_offset;
+        state.ordinal = ordinal;
+        if (tinta_vec_push(&app->fit_states, &state))
+            return TINTA_VEC_PTR(TintaFitState, app->fit_states,
+                                 app->fit_states.len - 1);
+    }
+    return NULL;
+}
+
+static LayoutSnapshot take_snapshot(const TintaApp *app) {
+    LayoutSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.text_runs = app->text_runs.len;
+    snap.rects = app->rects.len;
+    snap.lines = app->lines.len;
+    snap.paths = app->paths.len;
+    snap.path_points = app->path_points.len;
+    snap.bitmaps = app->bitmaps.len;
+    snap.svgs = app->svgs.len;
+    snap.headings = app->headings.len;
+    snap.code_blocks = app->code_blocks.len;
+    snap.mermaid_blocks = app->mermaid_blocks.len;
+    snap.svg_blocks = app->svg_blocks.len;
+    snap.details_blocks = app->details_blocks.len;
+    snap.horizontal_regions = app->horizontal_regions.len;
+    snap.doc_text = app->doc_text.len;
+    snap.content_width = app->content_width;
+    return snap;
+}
+
+static void rollback_to(TintaApp *app, const LayoutSnapshot *snap) {
+    size_t i;
+    for (i = snap->text_runs; i < app->text_runs.len; i++) {
+        TintaTextRun *run = TINTA_VEC_PTR(TintaTextRun, app->text_runs, i);
+        if (run->layout) run->layout->lpVtbl->Release(run->layout);
+        free(run->text);
+        free(run->url);
+    }
+    for (i = snap->headings; i < app->headings.len; i++) {
+        TintaHeading *heading = TINTA_VEC_PTR(TintaHeading, app->headings, i);
+        free(heading->text);
+        free(heading->slug);
+    }
+    for (i = snap->code_blocks; i < app->code_blocks.len; i++) {
+        TintaCodeBlock *block = TINTA_VEC_PTR(TintaCodeBlock, app->code_blocks, i);
+        free(block->text);
+        free(block->language);
+    }
+    for (i = snap->mermaid_blocks; i < app->mermaid_blocks.len; i++) {
+        TintaMermaidBlock *block = TINTA_VEC_PTR(
+            TintaMermaidBlock, app->mermaid_blocks, i);
+        free(block->text);
+    }
+    app->text_runs.len = snap->text_runs;
+    app->rects.len = snap->rects;
+    app->lines.len = snap->lines;
+    app->paths.len = snap->paths;
+    app->path_points.len = snap->path_points;
+    app->bitmaps.len = snap->bitmaps;
+    app->svgs.len = snap->svgs;
+    app->headings.len = snap->headings;
+    app->code_blocks.len = snap->code_blocks;
+    app->mermaid_blocks.len = snap->mermaid_blocks;
+    app->svg_blocks.len = snap->svg_blocks;
+    app->details_blocks.len = snap->details_blocks;
+    app->horizontal_regions.len = snap->horizontal_regions;
+    app->doc_text.len = snap->doc_text;
+    if (app->doc_text.data) app->doc_text.data[app->doc_text.len] = 0;
+    app->content_width = snap->content_width;
+    app->hit_index_dirty = true;
 }
 
 static void apply_font_fallback(TintaApp *app, IDWriteTextLayout *layout) {
@@ -999,6 +1325,10 @@ static bool add_connector_path(TintaApp *app, const D2D1_POINT_2F *points,
     item.stroke = stroke;
     item.opacity = 1.0f;
     item.dashed = dashed;
+    item.filled = false;
+    item.closed = false;
+    item.slice = false;
+    item.cx = item.cy = item.radius = item.a0 = item.a1 = 0;
     item.layer = 1;
     item.horizontal_region = app->active_horizontal_region;
     if (!tinta_vec_push(&app->paths, &item)) {
@@ -1135,6 +1465,23 @@ static bool add_wrapped(TintaApp *app, InlineState *state, const wchar_t *text,
         if (!text_clusters(app, style->format, text + position,
                            newline - position, &clusters, &cluster_count))
             return false;
+        {
+            bool *can_break = (bool *)calloc(newline - position + 1,
+                                             sizeof(*can_break));
+            size_t cluster_char = 0;
+            UINT32 mark;
+            if (can_break &&
+                analyze_break_opportunities(app, text + position,
+                                            newline - position, can_break)) {
+                for (mark = 0; mark < cluster_count; mark++) {
+                    cluster_char += clusters[mark].length;
+                    if (cluster_char < newline - position &&
+                        can_break[cluster_char])
+                        clusters[mark].canWrapLineAfter = 1;
+                }
+            }
+            free(can_break);
+        }
         line_position = position;
         while (cluster_index < cluster_count) {
             UINT32 scan = cluster_index;
@@ -1201,96 +1548,22 @@ static bool add_wrapped(TintaApp *app, InlineState *state, const wchar_t *text,
 }
 
 #if TINTA_ENABLE_MATH
-static bool font_name_contains(const wchar_t *name, size_t name_length,
-                               const wchar_t *family) {
-    size_t family_length = wcslen(family);
-    size_t index;
-    if (family_length > name_length) return false;
-    for (index = 0; index <= name_length - family_length; index++) {
-        if (_wcsnicmp(name + index, family, family_length) == 0)
-            return true;
-    }
-    return false;
-}
-
 static bool math_font_available(void) {
-    static int cached = -1;
-    static const wchar_t *paths[] = {
-        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
-        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
-    };
-    static const HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
-    size_t root_index;
-    if (cached >= 0) return cached != 0;
-    cached = 0;
-    for (root_index = 0; root_index < 2 && !cached; root_index++) {
-        HKEY key = NULL;
-        DWORD index = 0;
-        if (RegOpenKeyExW(roots[root_index], paths[root_index], 0,
-                          KEY_READ, &key) != ERROR_SUCCESS) continue;
-        for (;;) {
-            wchar_t name[256];
-            wchar_t value[512];
-            wchar_t expanded[512];
-            wchar_t font_path[768];
-            DWORD name_length = (DWORD)(sizeof(name) / sizeof(name[0]));
-            DWORD value_size = (DWORD)sizeof(value);
-            DWORD value_type = 0;
-            LONG status = RegEnumValueW(key, index++, name, &name_length,
-                                        NULL, &value_type,
-                                        (BYTE *)value, &value_size);
-            if (status == ERROR_NO_MORE_ITEMS) break;
-            if (status == ERROR_SUCCESS &&
-                font_name_contains(name, name_length, L"Cambria Math") &&
-                (value_type == REG_SZ || value_type == REG_EXPAND_SZ) &&
-                value_size >= sizeof(wchar_t)) {
-                const wchar_t *font_file = value;
-                value[(sizeof(value) / sizeof(value[0])) - 1] = 0;
-                if (value_type == REG_EXPAND_SZ &&
-                    ExpandEnvironmentStringsW(value, expanded,
-                        (DWORD)(sizeof(expanded) / sizeof(expanded[0]))) > 0)
-                    font_file = expanded;
-                if ((font_file[0] == L'\\' && font_file[1] == L'\\') ||
-                    (font_file[0] && font_file[1] == L':')) {
-                    wcsncpy_s(font_path,
-                        sizeof(font_path) / sizeof(font_path[0]),
-                        font_file, _TRUNCATE);
-                } else {
-                    UINT windows_length = GetWindowsDirectoryW(
-                        font_path,
-                        (UINT)(sizeof(font_path) / sizeof(font_path[0])));
-                    if (!windows_length ||
-                        windows_length >= sizeof(font_path) /
-                                          sizeof(font_path[0]))
-                        continue;
-                    wcscat_s(font_path,
-                        sizeof(font_path) / sizeof(font_path[0]),
-                        L"\\Fonts\\");
-                    wcscat_s(font_path,
-                        sizeof(font_path) / sizeof(font_path[0]),
-                        font_file);
-                }
-                cached = tinta_math_ot_font_file_valid(font_path, NULL) ? 1 : 0;
-                if (cached) break;
-            }
-        }
-        RegCloseKey(key);
-    }
-    return cached != 0;
+    return true;
 }
 
 static IDWriteTextFormat *create_math_format(
         TintaApp *app, float font_size, TintaMathTextStyle style) {
-    const wchar_t *family = L"Cambria Math";
+    const wchar_t *family = app->theme->font_family;
     TintaDWriteFontWeight weight = TINTA_DWRITE_FONT_WEIGHT_NORMAL;
     TintaDWriteFontStyle font_style = TINTA_DWRITE_FONT_STYLE_NORMAL;
     IDWriteTextFormat *format = NULL;
-    if (style == TINTA_MATH_STYLE_TEXT || style == TINTA_MATH_STYLE_SANS)
-        family = app->theme->font_family;
-    else if (style == TINTA_MATH_STYLE_MONO)
+    if (style == TINTA_MATH_STYLE_MONO)
         family = app->theme->code_font_family;
+    else if (style == TINTA_MATH_STYLE_SYMBOL)
+        family = L"Cambria Math";
     if (style == TINTA_MATH_STYLE_BOLD)
-        weight = TINTA_DWRITE_FONT_WEIGHT_BOLD;
+        weight = TINTA_DWRITE_FONT_WEIGHT_SEMI_BOLD;
     if (style == TINTA_MATH_STYLE_ITALIC)
         font_style = TINTA_DWRITE_FONT_STYLE_ITALIC;
     if (FAILED(app->dwrite_factory->lpVtbl->CreateTextFormat(
@@ -1312,6 +1585,8 @@ static bool measure_math_text(void *opaque, const char *utf8, size_t length,
     IDWriteTextFormat *format = NULL;
     IDWriteTextLayout *layout = NULL;
     TintaDWriteTextMetrics metrics = {0};
+    TintaDWriteLineMetrics line_metrics = {0};
+    UINT32 actual_line_count = 0;
     bool ok = tinta_utf8_to_utf16(utf8, length, &wide);
     if (ok) format = create_math_format(app, font_size, style);
     if (ok && format)
@@ -1319,8 +1594,18 @@ static bool measure_math_text(void *opaque, const char *utf8, size_t length,
                                 100000.0f, &layout, &metrics);
     if (ok) {
         result->width = metrics.widthIncludingTrailingWhitespace;
-        result->ascent = metrics.height * 0.78f;
-        result->descent = metrics.height - result->ascent;
+        if (layout &&
+            SUCCEEDED(layout->lpVtbl->GetLineMetrics(
+                layout, &line_metrics, 1, &actual_line_count)) &&
+            actual_line_count > 0 && line_metrics.height > 0 &&
+            line_metrics.baseline > 0) {
+            result->ascent = line_metrics.baseline;
+            result->descent = maxf(0, line_metrics.height -
+                                      line_metrics.baseline);
+        } else {
+            result->ascent = metrics.height * 0.78f;
+            result->descent = metrics.height - result->ascent;
+        }
     }
     if (layout) layout->lpVtbl->Release(layout);
     if (format) format->lpVtbl->Release(format);
@@ -1422,16 +1707,36 @@ static bool append_math_anchor(TintaApp *app, const wchar_t *text,
 }
 
 static bool emit_math_layout(TintaApp *app, const TintaMathLayout *layout,
-                             const char *raw, float x, float top) {
+                             const char *raw, float x, float top,
+                             const InlineStyle *style) {
     TintaStr16 raw_wide = {0};
+    TintaTextRun *anchor = NULL;
     size_t i;
     float baseline = top + layout->ascent;
+    uint32_t color = style && style->url ? style->color : app->theme->text;
+    const char *url = style ? style->url : NULL;
+    if (style && style->highlight &&
+        !add_rect(app, x - scale(app, 1), top,
+                  x + layout->width + scale(app, 1),
+                  top + layout->ascent + layout->descent,
+                  app->theme->dark ? 0x665A18 : 0xFFF0A6,
+                  scale(app, 2), false, 0))
+        return false;
     if (!tinta_utf8_to_utf16(raw, strlen(raw), &raw_wide) ||
         !append_math_anchor(app, raw_wide.data, raw_wide.len, x, top,
                             layout->width,
-                            layout->ascent + layout->descent, NULL)) {
+                            layout->ascent + layout->descent, &anchor)) {
         tinta_str16_destroy(&raw_wide);
         return false;
+    }
+    if (anchor && url) {
+        free(anchor->url);
+        anchor->url = tinta_str8_dup(url, strlen(url));
+        if (!anchor->url) {
+            tinta_str16_destroy(&raw_wide);
+            return false;
+        }
+        anchor->underline = style->underline;
     }
     tinta_str16_destroy(&raw_wide);
     for (i = 0; i < layout->primitive_count; i++) {
@@ -1440,7 +1745,7 @@ static bool emit_math_layout(TintaApp *app, const TintaMathLayout *layout,
             if (!add_line(app, x + primitive->x,
                           baseline + primitive->baseline,
                           x + primitive->x2, baseline + primitive->y2,
-                          app->theme->text,
+                          color,
                           maxf(1.0f, primitive->thickness))) return false;
         } else {
             TintaStr16 wide = {0};
@@ -1456,31 +1761,31 @@ static bool emit_math_layout(TintaApp *app, const TintaMathLayout *layout,
                 app, primitive->font_size, primitive->style);
             if (ok && format)
                 ok = append_run_ex(app, wide.data, wide.len, format,
-                    app->theme->text, x + primitive->x,
+                    color, x + primitive->x,
                     baseline + primitive->baseline - glyph.ascent,
-                    NULL, false, &run);
-            if (run) run->decorative = true;
+                    url, false, &run);
+            if (run) {
+                run->decorative = true;
+                if (style) {
+                    run->underline = style->underline;
+                    run->strikethrough = style->strikethrough;
+                }
+            }
             if (format) format->lpVtbl->Release(format);
             tinta_str16_destroy(&wide);
             if (!ok) return false;
         }
     }
+    if (style && style->strikethrough &&
+        !add_line(app, x, top + layout->ascent * 0.55f,
+                  x + layout->width, top + layout->ascent * 0.55f,
+                  color, maxf(1.0f, scale(app, 1))))
+        return false;
     return true;
 }
 
-static bool layout_math_native(TintaApp *app, const TintaElement *element,
-                               InlineState *state, bool display) {
-    TintaMathCacheEntry *cached;
-    const TintaMathLayout *layout;
-    float font_size = state->base_line_height / 1.7f;
-    float x;
-    float top;
-    size_t region_index = SIZE_MAX;
-    RECT viewport;
-    bool ok = false;
+static bool math_layout_can_use(TintaApp *app, TintaMathCacheEntry *cached) {
     size_t remaining;
-    if (!math_font_available()) return false;
-    cached = math_cache_entry(app, element, font_size, display);
     if (!cached || !cached->parsed.success || !cached->layout_ready)
         return false;
     remaining = app->max_ast_nodes > app->ast_node_count +
@@ -1489,6 +1794,66 @@ static bool layout_math_native(TintaApp *app, const TintaElement *element,
             app->math_ast_nodes_used : 0;
     if (cached->parsed.node_count > remaining) return false;
     app->math_ast_nodes_used += cached->parsed.node_count;
+    return true;
+}
+
+static bool layout_math_block_native(TintaApp *app, const TintaElement *element,
+                                     float *y, float left, float right) {
+    TintaMathCacheEntry *cached;
+    const TintaMathLayout *layout;
+    float font_size = format_line_height(app->body_format) / 1.7f * 1.06f;
+    float top_gap = ui_scale(app, 6);
+    float bottom_gap = ui_scale(app, 14);
+    float x;
+    float top;
+    size_t region_index = SIZE_MAX;
+    RECT viewport;
+    bool ok = false;
+    if (!math_font_available()) return false;
+    cached = math_cache_entry(app, element, font_size, true);
+    if (!math_layout_can_use(app, cached)) return false;
+    layout = &cached->layout;
+    *y += top_gap;
+    viewport.left = (LONG)left;
+    viewport.right = (LONG)right;
+    viewport.top = (LONG)*y;
+    viewport.bottom = (LONG)ceilf(*y + layout->ascent + layout->descent);
+    region_index = begin_horizontal_region(
+        app, TINTA_HORIZONTAL_MATH, element->source_offset, viewport, true);
+    if (region_index == SIZE_MAX) goto done;
+    x = layout->width <= right - left ?
+        left + (right - left - layout->width) * 0.5f : left;
+    top = *y;
+    ok = emit_math_layout(app, layout, element->raw, x, top, NULL);
+    if (!ok) goto done;
+    finish_horizontal_region(app, region_index);
+    {
+        TintaHorizontalRegion *region = horizontal_region(app, region_index);
+        *y += layout->ascent + layout->descent + bottom_gap +
+              (region && region->overflow ? ui_scale(app, 14) : 0);
+    }
+done:
+    if (!ok && region_index != SIZE_MAX &&
+        app->active_horizontal_region == region_index)
+        finish_horizontal_region(app, region_index);
+    return ok;
+}
+
+static bool layout_math_native(TintaApp *app, const TintaElement *element,
+                               InlineState *state, const InlineStyle *style,
+                               bool display) {
+    TintaMathCacheEntry *cached;
+    const TintaMathLayout *layout;
+    float font_size = state->base_line_height / 1.7f;
+    float x;
+    float top;
+    size_t region_index = SIZE_MAX;
+    RECT viewport;
+    bool ok = false;
+    if (!math_font_available()) return false;
+    if (display) font_size *= 1.06f;
+    cached = math_cache_entry(app, element, font_size, display);
+    if (!math_layout_can_use(app, cached)) return false;
     layout = &cached->layout;
     if (!display && state->x + layout->width > state->right &&
         state->x > state->left) inline_next_line(app, state);
@@ -1500,6 +1865,7 @@ static bool layout_math_native(TintaApp *app, const TintaElement *element,
             }
             inline_next_line(app, state);
         }
+        state->y += ui_scale(app, 6);
         viewport.left = (LONG)state->left;
         viewport.right = (LONG)state->right;
         viewport.top = (LONG)state->y;
@@ -1524,13 +1890,14 @@ static bool layout_math_native(TintaApp *app, const TintaElement *element,
         x = state->x;
         top = state->y + state->line_ascent - layout->ascent;
     }
-    ok = emit_math_layout(app, layout, element->raw, x, top);
+    ok = emit_math_layout(app, layout, element->raw, x, top, style);
     if (!ok) goto done;
     if (display) {
         TintaHorizontalRegion *region;
         finish_horizontal_region(app, region_index);
         region = horizontal_region(app, region_index);
         state->y += layout->ascent + layout->descent +
+                    ui_scale(app, 14) +
                     (region && region->overflow ? ui_scale(app, 14) : 0);
         state->x = state->left;
         inline_reset_line(app, state);
@@ -1657,6 +2024,39 @@ ruby_done:
         return ok;
     }
     if (element->type == TINTA_ELEMENT_IMAGE) {
+        if (state->allow_inline_images) {
+            float image_y = state->y;
+            float image_left = state->x;
+            float before_width = app->content_width;
+            size_t bitmap_start = app->bitmaps.len;
+            size_t svg_start = app->svgs.len;
+            if (state->x > state->left && state->x + scale(app, 48) > state->right)
+                inline_next_line(app, state);
+            image_y = state->y;
+            image_left = state->x;
+            if (!layout_image(app, element, &image_y, image_left, state->right))
+                return false;
+            {
+                float image_right = image_left;
+                float image_bottom = image_y;
+                if (app->bitmaps.len > bitmap_start) {
+                    TintaDrawBitmap *item = TINTA_VEC_PTR(
+                        TintaDrawBitmap, app->bitmaps, app->bitmaps.len - 1);
+                    image_right = (float)item->rect.right;
+                    image_bottom = (float)item->rect.bottom;
+                } else if (app->svgs.len > svg_start) {
+                    TintaDrawSvg *item = TINTA_VEC_PTR(
+                        TintaDrawSvg, app->svgs, app->svgs.len - 1);
+                    image_right = (float)item->rect.right;
+                    image_bottom = (float)item->rect.bottom;
+                }
+                state->line_height = maxf(state->line_height,
+                                          image_bottom - state->y);
+                state->x = image_right + scale(app, 6);
+                app->content_width = maxf(before_width, image_right);
+            }
+            return true;
+        }
         state->x = state->left;
         if (!layout_image(app, element, &state->y, state->left, state->right)) return false;
         inline_reset_line(app, state);
@@ -1666,7 +2066,7 @@ ruby_done:
         element->type == TINTA_ELEMENT_MATH_DISPLAY) {
         bool display = element->type == TINTA_ELEMENT_MATH_DISPLAY;
 #if TINTA_ENABLE_MATH
-        if (layout_math_native(app, element, state, display)) return true;
+        if (layout_math_native(app, element, state, &style, display)) return true;
 #endif
         return layout_math_fallback(app, element, state, &style, display);
     }
@@ -1695,7 +2095,8 @@ ruby_done:
         vertical_offset = (state->base_line_height -
                            format->lpVtbl->GetFontSize(format) * 1.2f) * 0.5f;
         result = append_run(app, wide.data, wide.len, format,
-                            style.url && style.url[0] ? style.color : app->theme->code,
+                            style.url && style.url[0] ? style.color :
+                                theme_inline_code_color(app->theme),
                             state->x, state->y + maxf(0, vertical_offset),
                             style.url, &code_run);
         if (result) {
@@ -1753,6 +2154,12 @@ static bool layout_paragraph(TintaApp *app, const TintaElement *element,
         }
         if (svg) return layout_svg_block(app, image, y, left, right);
     }
+#endif
+#if TINTA_ENABLE_MATH
+    if (element->child_count == 1 &&
+        element->children[0]->type == TINTA_ELEMENT_MATH_DISPLAY &&
+        layout_math_block_native(app, element->children[0], y, left, right))
+        return tinta_str16_append(&app->doc_text, L"\n\n", 2);
 #endif
     float line_height = format_line_height(app->body_format);
     InlineState state = {left, right, left, *y, line_height, line_height};
@@ -1849,7 +2256,7 @@ static bool layout_heading(TintaApp *app, const TintaElement *element,
         if (!heading.text || !heading.slug || !tinta_vec_push(&app->headings, &heading)) {
             free(heading.text); free(heading.slug); ok = false;
         }
-        if (level <= 2) {
+        if (level <= 2 && app->heading_rules_enabled) {
             float stroke = scale(app, level == 1 ? 2.0f : 1.0f);
             *y += scale(app, 6);
             add_line_alpha(app, left, *y, right, *y, app->theme->heading,
@@ -2130,96 +2537,158 @@ static bool layout_list(TintaApp *app, const TintaElement *element,
     return true;
 }
 
+static float snapshot_right_edge(const TintaApp *app, const LayoutSnapshot *snap) {
+    float max_right = 0;
+    size_t i;
+    for (i = snap->text_runs; i < app->text_runs.len; i++) {
+        const TintaTextRun *run = TINTA_VEC_PTR(TintaTextRun, app->text_runs, i);
+        max_right = maxf(max_right, run->x + run->width);
+    }
+    for (i = snap->rects; i < app->rects.len; i++) {
+        const TintaDrawRect *rect = TINTA_VEC_PTR(TintaDrawRect, app->rects, i);
+        max_right = maxf(max_right, (float)rect->rect.right);
+    }
+    for (i = snap->bitmaps; i < app->bitmaps.len; i++) {
+        const TintaDrawBitmap *item = TINTA_VEC_PTR(
+            TintaDrawBitmap, app->bitmaps, i);
+        max_right = maxf(max_right, (float)item->rect.right);
+    }
+    for (i = snap->svgs; i < app->svgs.len; i++) {
+        const TintaDrawSvg *item = TINTA_VEC_PTR(TintaDrawSvg, app->svgs, i);
+        max_right = maxf(max_right, (float)item->rect.right);
+    }
+    return max_right;
+}
+
+static bool layout_table_cell(TintaApp *app, const TintaElement *cell,
+                              bool header, float left, float right, float top,
+                              float *bottom) {
+    float line_height = format_line_height(header ? app->bold_format : app->body_format);
+    InlineState state = {left, right, left, top, line_height, line_height};
+    InlineStyle style = {
+        .format = header ? app->bold_format : app->body_format,
+        .color = header ? app->theme->heading : app->theme->text,
+        .bold = header
+    };
+    size_t child;
+    state.allow_inline_images = true;
+    inline_begin(app, &state);
+    for (child = 0; child < cell->child_count; child++)
+        if (!layout_inline(app, cell->children[child], &state, style))
+            return false;
+    *bottom = state.y + state.line_height;
+    return true;
+}
+
 static bool layout_table(TintaApp *app, const TintaElement *element,
                          float *y, float left, float right) {
     size_t r, c, columns = element->col_count > 0 ? (size_t)element->col_count : 1;
     float *desired = (float *)calloc(columns, sizeof(*desired));
-    float *minimum = (float *)calloc(columns, sizeof(*minimum));
     float *widths = (float *)calloc(columns, sizeof(*widths));
     float available = right - left;
-    float desired_sum = 0, minimum_sum = 0, table_width;
-    bool ok = desired && minimum && widths;
+    float desired_sum = 0, table_width;
+    float padding = scale(app, 7);
+    float min_col = maxf(scale(app, 40),
+                         format_line_height(app->body_format) * 2.5f + padding * 2);
+    TintaFitState *fit = fit_state(app, TINTA_HORIZONTAL_TABLE,
+                                   element->source_offset, 0, true);
+    bool fitted = fit && fit->fitted;
+    bool ok = desired && widths;
     if (!ok) goto done;
-    for (c = 0; c < columns; c++) {
-        desired[c] = scale(app, 60);
-        minimum[c] = scale(app, 50);
-    }
+    for (c = 0; c < columns; c++) desired[c] = min_col;
     for (r = 0; r < element->child_count; r++) {
         const TintaElement *row = element->children[r];
         for (c = 0; c < row->child_count && c < columns; c++) {
-            TintaStr8 utf8 = {0};
-            TintaStr16 wide = {0};
-            IDWriteTextFormat *format = r ? app->body_format : app->bold_format;
-            if (flatten(row->children[c], &utf8) &&
-                tinta_utf8_to_utf16(utf8.data, utf8.len, &wide)) {
-                SIZE measured = measure(app, format, wide.data, wide.len);
-                float natural = measured.cx + scale(app, 14);
-                desired[c] = maxf(desired[c], natural);
-                minimum[c] = maxf(minimum[c], minf(natural, scale(app, 140)));
+            LayoutSnapshot snap = take_snapshot(app);
+            float bottom = 0;
+            float natural;
+            if (!layout_table_cell(app, row->children[c], r == 0, 0,
+                                   100000.0f, 0, &bottom)) {
+                rollback_to(app, &snap);
+                ok = false;
+                goto done;
             }
-            tinta_str8_destroy(&utf8);
-            tinta_str16_destroy(&wide);
+            natural = snapshot_right_edge(app, &snap) + padding * 2 + scale(app, 6);
+            rollback_to(app, &snap);
+            desired[c] = maxf(desired[c], natural);
         }
     }
-    for (c = 0; c < columns; c++) {
-        desired_sum += desired[c];
-        minimum_sum += minimum[c];
-    }
-    table_width = maxf(available, minimum_sum);
-    if (desired_sum <= table_width) {
-        float extra = (table_width - desired_sum) / columns;
+    for (c = 0; c < columns; c++) desired_sum += desired[c];
+    table_width = desired_sum;
+    if (fitted && table_width > available && available > 1) {
+        float k = available / table_width;
+        for (c = 0; c < columns; c++) widths[c] = desired[c] * k;
+        table_width = available;
+    } else if (table_width <= available) {
+        float extra = (available - table_width) / columns;
         for (c = 0; c < columns; c++) widths[c] = desired[c] + extra;
+        table_width = available;
     } else {
-        float shrinkable = desired_sum - minimum_sum;
-        float target = table_width - minimum_sum;
-        for (c = 0; c < columns; c++) {
-            float share = shrinkable > 0 ? (desired[c] - minimum[c]) / shrinkable : 0;
-            widths[c] = minimum[c] + maxf(0, target) * share;
+        bool *fixed = (bool *)calloc(columns, sizeof(*fixed));
+        float remaining = available;
+        size_t unfixed = columns;
+        bool changed = true;
+        if (!fixed) { ok = false; goto done; }
+        while (changed && unfixed) {
+            float fair = remaining / unfixed;
+            changed = false;
+            for (c = 0; c < columns; c++) {
+                if (!fixed[c] && desired[c] <= fair) {
+                    fixed[c] = true;
+                    remaining -= desired[c];
+                    unfixed--;
+                    changed = true;
+                }
+            }
         }
+        {
+            float natural_sum = 0;
+            for (c = 0; c < columns; c++)
+                if (!fixed[c]) natural_sum += desired[c];
+            for (c = 0; c < columns; c++) {
+                if (fixed[c]) widths[c] = desired[c];
+                else if (unfixed)
+                    widths[c] = maxf(min_col,
+                        remaining * (natural_sum > 0 ? desired[c] / natural_sum : 1.0f / unfixed));
+            }
+        }
+        free(fixed);
+        table_width = 0;
+        for (c = 0; c < columns; c++) table_width += widths[c];
     }
     app->content_width = maxf(app->content_width, left + table_width);
     for (r = 0; r < element->child_count; r++) {
         const TintaElement *row = element->children[r];
-        float row_top=*y, row_bottom=row_top+scale(app,36);
+        float row_top = *y, row_bottom = row_top + scale(app, 36);
         float x = left;
         for (c = 0; c < row->child_count && c < columns; c++) {
             float cell_width = widths[c];
-            float line_height = format_line_height(r ? app->body_format : app->bold_format);
-            float inner_left = x + scale(app,7);
-            float inner_right = x + cell_width - scale(app,7);
-            float content_x = inner_left;
-            TintaStr8 utf8 = {0};
-            TintaStr16 wide = {0};
-            IDWriteTextFormat *format = r ? app->body_format : app->bold_format;
+            float inner_left = x + padding;
+            float inner_right = x + cell_width - padding;
+            float content_left = inner_left;
+            float cell_bottom = row_top + padding;
             if (row->children[c]->align == 2 || row->children[c]->align == 3) {
-                if (flatten(row->children[c], &utf8) &&
-                    tinta_utf8_to_utf16(utf8.data, utf8.len, &wide)) {
-                    SIZE measured = measure(app, format, wide.data, wide.len);
-                    float content_width = minf((float)measured.cx, inner_right - inner_left);
+                LayoutSnapshot snap = take_snapshot(app);
+                float measured_bottom = 0;
+                if (layout_table_cell(app, row->children[c], r == 0, 0,
+                                      inner_right - inner_left,
+                                      0, &measured_bottom)) {
+                    float content_width = minf(snapshot_right_edge(app, &snap),
+                                               inner_right - inner_left);
                     if (row->children[c]->align == 2)
-                        content_x = inner_left + (inner_right - inner_left - content_width) * 0.5f;
-                    else content_x = inner_right - content_width;
+                        content_left = inner_left +
+                            (inner_right - inner_left - content_width) * 0.5f;
+                    else
+                        content_left = inner_right - content_width;
                 }
-                tinta_str8_destroy(&utf8);
-                tinta_str16_destroy(&wide);
+                rollback_to(app, &snap);
             }
-            InlineState state={inner_left,inner_right,content_x,row_top+scale(app,7),line_height,line_height};
-            size_t child;
-            inline_begin(app, &state);
-            for(child=0;child<row->children[c]->child_count;child++)
-                {
-                    InlineStyle style = {
-                        .format = r ? app->body_format : app->bold_format,
-                        .color = app->theme->text,
-                        .bold = r == 0
-                    };
-                    if(!layout_inline(app,row->children[c]->children[child],&state,
-                                      style)) {
-                        ok = false;
-                        goto done;
-                    }
-                }
-            row_bottom=maxf(row_bottom,state.y+state.line_height+scale(app,7));
+            if (!layout_table_cell(app, row->children[c], r == 0, content_left,
+                                   inner_right, row_top + padding, &cell_bottom)) {
+                ok = false;
+                goto done;
+            }
+            row_bottom = maxf(row_bottom, cell_bottom + padding);
             if (c + 1 < columns &&
                 !tinta_str16_append(&app->doc_text, L"\t", 1)) {
                 ok = false;
@@ -2235,9 +2704,9 @@ static bool layout_table(TintaApp *app, const TintaElement *element,
             ok = false;
             goto done;
         }
-        for(c=0;c<columns;c++) {
-            if (!add_rect(app,x,row_top,x+widths[c],row_bottom,
-                          app->theme->quote,0,true,1)) {
+        for (c = 0; c < columns; c++) {
+            if (!add_rect(app, x, row_top, x + widths[c], row_bottom,
+                          app->theme->quote, 0, true, 1)) {
                 ok = false;
                 goto done;
             }
@@ -2247,12 +2716,20 @@ static bool layout_table(TintaApp *app, const TintaElement *element,
             ok = false;
             goto done;
         }
-        *y=row_bottom;
+        *y = row_bottom;
     }
     *y += scale(app, 12);
     if (!tinta_str16_append(&app->doc_text, L"\n", 1)) ok = false;
+    if (fit && table_width > available + 1.0f) {
+        fit->candidate = true;
+        fit->button = fit_button_rect(app, left, *y - scale(app, 12) - scale(app, 30),
+                                      left + minf(table_width, available));
+    } else if (fit) {
+        fit->candidate = false;
+        memset(&fit->button, 0, sizeof(fit->button));
+    }
 done:
-    free(desired); free(minimum); free(widths);
+    free(desired); free(widths);
     return ok;
 }
 
@@ -2588,6 +3065,380 @@ static bool layout_image(TintaApp *app, const TintaElement *element, float *y, f
 }
 
 #if TINTA_ENABLE_MERMAID
+static TintaMermaidExtSize measure_mermaid_ext(
+        void *ctx, const char *utf8, size_t len,
+        const TintaMermaidTextStyle *style, float wrap_width) {
+    TintaApp *app = (TintaApp *)ctx;
+    TintaStr16 wide = {0};
+    TintaMermaidExtSize size = {0, 0};
+    IDWriteTextFormat *format = app->body_format;
+    SIZE measured;
+    if (style) {
+        if (style->mono) format = app->code_format;
+        else if (style->bold) format = app->bold_format;
+        else if (style->italic) format = app->italic_format;
+    }
+    if (!tinta_utf8_to_utf16(utf8, len, &wide)) return size;
+    if (wrap_width > 0)
+        measured = measure_wrapped(app, format, wide.data, wide.len, wrap_width);
+    else
+        measured = measure(app, format, wide.data, wide.len);
+    size.w = (float)measured.cx;
+    size.h = (float)measured.cy;
+    if (style && style->scale > 0 && style->scale != 1.0f) {
+        size.w *= style->scale;
+        size.h *= style->scale;
+    }
+    tinta_str16_destroy(&wide);
+    return size;
+}
+
+static uint32_t mermaid_role_color(const TintaApp *app, TintaMermaidRole role,
+                                   const TintaMermaidPrim *prim, float *opacity) {
+    static const uint32_t series[] = {
+        0x4C78A8, 0xF58518, 0x54A24B, 0xE45756, 0xB279A2,
+        0x72B7B2, 0xEECA3B, 0x9D755D, 0xBAB0AC, 0x1F77B4
+    };
+    *opacity = 1.0f;
+    switch (role) {
+        case TINTA_MERMAID_ROLE_TEXT: return app->theme->text;
+        case TINTA_MERMAID_ROLE_MUTED:
+            *opacity = 0.55f;
+            return app->theme->text;
+        case TINTA_MERMAID_ROLE_STROKE:
+        case TINTA_MERMAID_ROLE_ACCENT:
+            return app->theme->accent ? app->theme->accent : app->theme->heading;
+        case TINTA_MERMAID_ROLE_FILL:
+            return app->theme->code_background;
+        case TINTA_MERMAID_ROLE_ACCENT_SOFT:
+            *opacity = 0.18f;
+            return app->theme->accent ? app->theme->accent : app->theme->heading;
+        case TINTA_MERMAID_ROLE_BACKGROUND:
+            return app->theme->background;
+        case TINTA_MERMAID_ROLE_SERIES:
+            return series[(unsigned)(prim->series_index < 0 ? 0 :
+                prim->series_index) % 10];
+        case TINTA_MERMAID_ROLE_SERIES_SOFT:
+            *opacity = 0.28f;
+            return series[(unsigned)(prim->series_index < 0 ? 0 :
+                prim->series_index) % 10];
+        case TINTA_MERMAID_ROLE_CUSTOM:
+            *opacity = prim->custom_a > 0 ? prim->custom_a : 1.0f;
+            return ((uint32_t)(prim->custom_r * 255.0f) << 16) |
+                   ((uint32_t)(prim->custom_g * 255.0f) << 8) |
+                   (uint32_t)(prim->custom_b * 255.0f);
+        default:
+            return 0;
+    }
+}
+
+static bool add_polygon_path(TintaApp *app, const TintaMermaidExtPoint *pts,
+                             size_t count, uint32_t color, float opacity,
+                             float stroke, bool filled, bool closed,
+                             bool dashed) {
+    TintaDrawPath item;
+    size_t old_length = app->path_points.len;
+    size_t i;
+    float left, right;
+    if (!pts || count < 2) return true;
+    left = right = pts[0].x;
+    memset(&item, 0, sizeof(item));
+    for (i = 0; i < count; i++) {
+        D2D1_POINT_2F point = {pts[i].x, pts[i].y};
+        left = minf(left, pts[i].x);
+        right = maxf(right, pts[i].x);
+        if (!tinta_vec_push(&app->path_points, &point)) {
+            app->path_points.len = old_length;
+            return false;
+        }
+    }
+    item.point_offset = old_length;
+    item.point_count = count;
+    item.color = color;
+    item.stroke = stroke;
+    item.opacity = opacity;
+    item.dashed = dashed;
+    item.filled = filled;
+    item.closed = closed;
+    item.layer = 2;
+    item.horizontal_region = app->active_horizontal_region;
+    if (!tinta_vec_push(&app->paths, &item)) {
+        app->path_points.len = old_length;
+        return false;
+    }
+    track_horizontal_extent(app, left, right);
+    return true;
+}
+
+static bool add_slice_path(TintaApp *app, float cx, float cy, float radius,
+                           float a0, float a1, uint32_t color, float opacity,
+                           float stroke, bool filled) {
+    TintaDrawPath item;
+    memset(&item, 0, sizeof(item));
+    item.color = color;
+    item.stroke = stroke;
+    item.opacity = opacity;
+    item.filled = filled;
+    item.slice = true;
+    item.cx = cx;
+    item.cy = cy;
+    item.radius = radius;
+    item.a0 = a0;
+    item.a1 = a1;
+    item.layer = 2;
+    item.horizontal_region = app->active_horizontal_region;
+    track_horizontal_extent(app, cx - radius, cx + radius);
+    return tinta_vec_push(&app->paths, &item) != NULL;
+}
+
+static bool emit_mermaid_arrow(TintaApp *app, float x1, float y1,
+                               float x2, float y2, uint32_t color,
+                               float stroke, bool open_arrow) {
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float length = sqrtf(dx * dx + dy * dy);
+    float nx, ny, size;
+    if (length < 0.001f) return true;
+    nx = dx / length;
+    ny = dy / length;
+    size = maxf(stroke * 3.0f, scale(app, 6));
+    if (!add_line(app, x2, y2, x2 - nx * size + ny * size * 0.45f,
+                  y2 - ny * size - nx * size * 0.45f, color, stroke))
+        return false;
+    if (!add_line(app, x2, y2, x2 - nx * size - ny * size * 0.45f,
+                  y2 - ny * size + nx * size * 0.45f, color, stroke))
+        return false;
+    if (!open_arrow &&
+        !add_line(app, x2 - nx * size + ny * size * 0.45f,
+                  y2 - ny * size - nx * size * 0.45f,
+                  x2 - nx * size - ny * size * 0.45f,
+                  y2 - ny * size + nx * size * 0.45f, color, stroke))
+        return false;
+    (void)open_arrow;
+    return true;
+}
+
+static bool emit_mermaid_prims(TintaApp *app, const TintaMermaidBuilt *built,
+                               float ox, float oy) {
+    size_t i;
+    for (i = 0; i < built->prim_count; i++) {
+        const TintaMermaidPrim *prim = &built->prims[i];
+        float fill_a = 1.0f, stroke_a = 1.0f;
+        uint32_t fill = mermaid_role_color(app, prim->fill, prim, &fill_a);
+        uint32_t stroke = mermaid_role_color(app, prim->stroke, prim, &stroke_a);
+        float x1 = ox + prim->x1, y1 = oy + prim->y1;
+        float x2 = ox + prim->x2, y2 = oy + prim->y2;
+        float sw = prim->stroke_width > 0 ? prim->stroke_width : scale(app, 1);
+        if (prim->type == TINTA_MERMAID_PRIM_RECT ||
+            prim->type == TINTA_MERMAID_PRIM_ROUNDRECT ||
+            prim->type == TINTA_MERMAID_PRIM_ELLIPSE) {
+            TintaDrawShape shape = prim->type == TINTA_MERMAID_PRIM_ELLIPSE ?
+                TINTA_DRAW_SHAPE_ELLIPSE :
+                prim->type == TINTA_MERMAID_PRIM_ROUNDRECT ?
+                    TINTA_DRAW_SHAPE_ROUNDED : TINTA_DRAW_SHAPE_RECTANGLE;
+            if (prim->fill != TINTA_MERMAID_ROLE_NONE &&
+                !add_shape(app, x1, y1, x2, y2, fill, fill_a, shape, false, 0))
+                return false;
+            if (prim->stroke != TINTA_MERMAID_ROLE_NONE &&
+                !add_shape(app, x1, y1, x2, y2, stroke, stroke_a, shape,
+                           true, sw))
+                return false;
+        } else if (prim->type == TINTA_MERMAID_PRIM_LINE) {
+            TintaDrawLine *line;
+            if (prim->stroke != TINTA_MERMAID_ROLE_NONE &&
+                !add_line_alpha(app, x1, y1, x2, y2, stroke, sw, stroke_a))
+                return false;
+            if (app->lines.len) {
+                line = TINTA_VEC_PTR(TintaDrawLine, app->lines,
+                                     app->lines.len - 1);
+                line->dashed = prim->dashed;
+                line->layer = 2;
+            }
+            if ((prim->arrow || prim->open_arrow) &&
+                !emit_mermaid_arrow(app, x1, y1, x2, y2, stroke, sw,
+                                    prim->open_arrow))
+                return false;
+        } else if (prim->type == TINTA_MERMAID_PRIM_POLYGON) {
+            TintaMermaidExtPoint *shifted = NULL;
+            size_t p;
+            bool ok;
+            if (!prim->pts || !prim->pt_count) continue;
+            shifted = (TintaMermaidExtPoint *)malloc(
+                prim->pt_count * sizeof(*shifted));
+            if (!shifted) return false;
+            for (p = 0; p < prim->pt_count; p++) {
+                shifted[p].x = ox + prim->pts[p].x;
+                shifted[p].y = oy + prim->pts[p].y;
+            }
+            ok = true;
+            if (prim->fill != TINTA_MERMAID_ROLE_NONE)
+                ok = add_polygon_path(app, shifted, prim->pt_count, fill,
+                                      fill_a, 0, true, true, false);
+            if (ok && prim->stroke != TINTA_MERMAID_ROLE_NONE)
+                ok = add_polygon_path(app, shifted, prim->pt_count, stroke,
+                                      stroke_a, sw, false, true, prim->dashed);
+            free(shifted);
+            if (!ok) return false;
+        } else if (prim->type == TINTA_MERMAID_PRIM_SLICE) {
+            if (prim->fill != TINTA_MERMAID_ROLE_NONE &&
+                !add_slice_path(app, ox + prim->x1, oy + prim->y1, prim->radius,
+                                prim->a0, prim->a1, fill, fill_a, 0, true))
+                return false;
+            if (prim->stroke != TINTA_MERMAID_ROLE_NONE &&
+                !add_slice_path(app, ox + prim->x1, oy + prim->y1, prim->radius,
+                                prim->a0, prim->a1, stroke, stroke_a, sw, false))
+                return false;
+        } else if (prim->type == TINTA_MERMAID_PRIM_TEXT && prim->text) {
+            TintaStr16 wide = {0};
+            IDWriteTextFormat *format = prim->style.mono ? app->code_format :
+                prim->style.bold ? app->bold_format :
+                prim->style.italic ? app->italic_format : app->body_format;
+            SIZE measured;
+            float tx, ty;
+            TintaTextRun *run = NULL;
+            if (!tinta_utf8_to_utf16(prim->text, strlen(prim->text), &wide))
+                return false;
+            measured = measure(app, format, wide.data, wide.len);
+            tx = x1;
+            ty = y1;
+            if (prim->align_h == 0)
+                tx = x1 + (x2 - x1 - measured.cx) * 0.5f;
+            else if (prim->align_h > 0)
+                tx = x2 - measured.cx;
+            if (prim->align_v == 0)
+                ty = y1 + (y2 - y1 - measured.cy) * 0.5f;
+            else if (prim->align_v > 0)
+                ty = y2 - measured.cy;
+            if (!append_run_ex(app, wide.data, wide.len, format, fill,
+                               tx, ty, NULL, false, &run)) {
+                tinta_str16_destroy(&wide);
+                return false;
+            }
+            if (run) {
+                run->decorative = true;
+                run->opacity = fill_a;
+            }
+            tinta_str16_destroy(&wide);
+        }
+    }
+    return true;
+}
+
+static bool layout_mermaid_ext(TintaApp *app, const TintaElement *element,
+                               float *y, float left, float right,
+                               const char *source, size_t length,
+                               TintaMermaidExtKind kind) {
+    TintaMermaidBuilt built;
+    TintaFitState *fit;
+    float available = maxf(1, right - left);
+    float scale_factor = scale(app, 1);
+    float top = *y;
+    float block_right = left + maxf(right - left, scale(app, 240));
+    size_t region_index = SIZE_MAX;
+    size_t mermaid_block_index = SIZE_MAX;
+    RECT viewport;
+    memset(&built, 0, sizeof(built));
+    built = tinta_mermaid_ext_build(kind, source, length,
+                                    measure_mermaid_ext, app, scale_factor);
+    if (!built.ok) {
+        tinta_mermaid_built_destroy(&built);
+        return false;
+    }
+    fit = fit_state(app, TINTA_HORIZONTAL_MERMAID, element->source_offset,
+                    0, true);
+    if (fit && built.width > available + 1.0f) {
+        fit->candidate = true;
+        if (fit->fitted) {
+            float shrink = available / built.width;
+            tinta_mermaid_built_destroy(&built);
+            built = tinta_mermaid_ext_build(
+                kind, source, length, measure_mermaid_ext, app,
+                scale_factor * shrink);
+            if (!built.ok) {
+                tinta_mermaid_built_destroy(&built);
+                return false;
+            }
+        }
+    } else if (fit) {
+        fit->candidate = false;
+    }
+    top += code_header_height(app);
+    viewport.left = (LONG)left;
+    viewport.right = (LONG)block_right;
+    viewport.top = (LONG)top;
+    viewport.bottom = (LONG)ceilf(top + built.height);
+    region_index = begin_horizontal_region(
+        app, TINTA_HORIZONTAL_MERMAID, element->source_offset, viewport, true);
+    if (region_index == SIZE_MAX) {
+        tinta_mermaid_built_destroy(&built);
+        return false;
+    }
+    {
+        TintaStr16 wide_source = {0};
+        TintaMermaidBlock block;
+        if (!tinta_utf8_to_utf16(source, length, &wide_source)) {
+            tinta_mermaid_built_destroy(&built);
+            return false;
+        }
+        memset(&block, 0, sizeof(block));
+        block.rect.left = (LONG)left;
+        block.rect.top = (LONG)*y;
+        block.rect.right = (LONG)block_right;
+        block.rect.bottom = (LONG)(top + built.height);
+        block.text = tinta_wcsdup_n(wide_source.data, wide_source.len);
+        block.horizontal_region = region_index;
+        block.collapse_state = SIZE_MAX;
+        block.expansion = 1.0f;
+        {
+            const TintaHorizontalRegion *region = horizontal_region_const(
+                app, region_index);
+            if (region) {
+                block.collapse_state = region->collapse_state;
+                block.expansion = region->expansion;
+            }
+        }
+        tinta_str16_destroy(&wide_source);
+        if (!block.text || !tinta_vec_push(&app->mermaid_blocks, &block)) {
+            free(block.text);
+            tinta_mermaid_built_destroy(&built);
+            return false;
+        }
+        mermaid_block_index = app->mermaid_blocks.len - 1;
+    }
+    {
+        float offset = left + maxf(0, (block_right - left - built.width) * 0.5f);
+        if (!emit_mermaid_prims(app, &built, offset, top)) {
+            tinta_mermaid_built_destroy(&built);
+            return false;
+        }
+    }
+    finish_horizontal_region(app, region_index);
+    {
+        TintaHorizontalRegion *region = horizontal_region(app, region_index);
+        float natural_bottom = top + built.height +
+            (region && region->overflow ? ui_scale(app, 14) : 0);
+        float visible_bottom = *y + code_header_height(app) +
+            (natural_bottom - *y - code_header_height(app)) *
+                (region ? region->expansion : 1.0f);
+        if (region)
+            region->viewport.bottom = min(region->viewport.bottom,
+                                          (LONG)visible_bottom);
+        if (mermaid_block_index < app->mermaid_blocks.len) {
+            TintaMermaidBlock *block = TINTA_VEC_PTR(
+                TintaMermaidBlock, app->mermaid_blocks, mermaid_block_index);
+            block->rect.bottom = (LONG)visible_bottom;
+            block->expansion = region ? region->expansion : 1.0f;
+            if (fit && fit->candidate)
+                fit->button = fit_button_rect(
+                    app, (float)block->rect.left, (float)block->rect.top,
+                    (float)block->rect.right);
+        }
+        *y = visible_bottom + scale(app, 24);
+    }
+    tinta_mermaid_built_destroy(&built);
+    return true;
+}
+
 static bool layout_mermaid(TintaApp *app, const TintaElement *element,
                            float *y, float left, float right) {
     TintaStr8 source={0};
@@ -2607,6 +3458,20 @@ static bool layout_mermaid(TintaApp *app, const TintaElement *element,
     if(!flatten(element,&source)) {
         tinta_vec_destroy(&label_boxes);
         return false;
+    }
+    {
+        TintaMermaidExtKind kind = tinta_mermaid_ext_detect(
+            source.data, source.len);
+        if (kind != TINTA_MERMAID_EXT_NONE &&
+            kind != TINTA_MERMAID_EXT_FLOWCHART) {
+            bool ok;
+            tinta_vec_destroy(&label_boxes);
+            ok = layout_mermaid_ext(app, element, y, left, right,
+                                    source.data, source.len, kind);
+            tinta_str8_destroy(&source);
+            if (!ok) return layout_code(app, element, y, left, right);
+            return true;
+        }
     }
     cached = tinta_app_mermaid_parse(app, element, source.data, source.len);
     if (!cached) goto failed;
@@ -2665,10 +3530,10 @@ static bool layout_mermaid(TintaApp *app, const TintaElement *element,
         subgraph_title_sizes[i].height = (float)wrapped.cy;
         tinta_str16_destroy(&wide);
     }
+    float mermaid_rank_gap = scale(app, 78);
     {
         bool vertical = parsed.diagram.direction == TINTA_MERMAID_TOP_TO_BOTTOM ||
                         parsed.diagram.direction == TINTA_MERMAID_BOTTOM_TO_TOP;
-        float rank_gap = scale(app, 78);
         for (i = 0; i < parsed.diagram.edge_count; i++) {
             const char *edge_label = parsed.diagram.edges[i].label;
             TintaStr16 wide = {0};
@@ -2686,7 +3551,7 @@ static bool layout_mermaid(TintaApp *app, const TintaElement *element,
                                maxf(scale(app, 60), measured.cx + scale(app, 12)));
             label_height = maxf(scale(app, 28), measured.cy + scale(app, 8));
             extent = vertical ? label_height : label_width;
-            rank_gap = maxf(rank_gap, extent + scale(app, 20));
+            mermaid_rank_gap = maxf(mermaid_rank_gap, extent + scale(app, 20));
             tinta_str16_destroy(&wide);
         }
         graph = tinta_mermaid_layout(&parsed.diagram, sizes,
@@ -2694,10 +3559,32 @@ static bool layout_mermaid(TintaApp *app, const TintaElement *element,
                                      subgraph_title_sizes,
                                      parsed.diagram.subgraph_count,
                                      scale(app, 1),
-                                     scale(app, 32), rank_gap);
+                                     scale(app, 32), mermaid_rank_gap);
     }
     if (graph.node_count != parsed.diagram.node_count ||
         graph.subgraph_count != parsed.diagram.subgraph_count) goto failed;
+    {
+        TintaFitState *fit = fit_state(app, TINTA_HORIZONTAL_MERMAID,
+                                       element->source_offset, 0, true);
+        float available = maxf(1, right - left);
+        if (fit && graph.width > available + 1.0f) {
+            fit->candidate = true;
+            if (fit->fitted) {
+                float shrink = available / graph.width;
+                tinta_mermaid_layout_destroy(&graph);
+                graph = tinta_mermaid_layout(&parsed.diagram, sizes,
+                                             parsed.diagram.node_count,
+                                             subgraph_title_sizes,
+                                             parsed.diagram.subgraph_count,
+                                             scale(app, 1) * shrink,
+                                             scale(app, 32) * shrink,
+                                             mermaid_rank_gap * shrink);
+                if (graph.node_count != parsed.diagram.node_count) goto failed;
+            }
+        } else if (fit) {
+            fit->candidate = false;
+        }
+    }
     {
         float block_top = top;
         float block_right = left + maxf(right - left, scale(app, 240));
@@ -3096,6 +3983,15 @@ static bool layout_mermaid(TintaApp *app, const TintaElement *element,
                     mermaid_block_index);
                 block->rect.bottom = (LONG)visible_bottom;
                 block->expansion = region ? region->expansion : 1.0f;
+                {
+                    TintaFitState *fit = fit_state(
+                        app, TINTA_HORIZONTAL_MERMAID,
+                        element->source_offset, 0, false);
+                    if (fit && fit->candidate)
+                        fit->button = fit_button_rect(
+                            app, (float)block->rect.left, (float)block->rect.top,
+                            (float)block->rect.right);
+                }
             }
             *y = visible_bottom + scale(app, 24);
         }
@@ -3128,6 +4024,79 @@ static bool add_scroll_anchor(TintaApp *app, const TintaElement *element,
     return tinta_vec_push(&app->scroll_anchors, &anchor) != NULL;
 }
 
+static bool layout_frontmatter(TintaApp *app, const TintaElement *element,
+                               float *y, float left, float right) {
+    float chip_h = scale(app, 22);
+    float pad = scale(app, 8);
+    float gap = scale(app, 6);
+    float x = left;
+    size_t i;
+    TintaStr16 title = {0};
+    if (element->text && element->text[0] &&
+        tinta_utf8_to_utf16(element->text, strlen(element->text), &title)) {
+        TintaTextRun *run = NULL;
+        SIZE size = measure(app, app->small_format, title.data, title.len);
+        if (!append_run_ex(app, title.data, title.len, app->small_format,
+                           app->theme->text, x, *y + (chip_h - size.cy) * 0.5f,
+                           NULL, false, &run)) {
+            tinta_str16_destroy(&title);
+            return false;
+        }
+        if (run) run->opacity = 0.65f;
+        x += size.cx + gap;
+    }
+    tinta_str16_destroy(&title);
+    for (i = 0; i < element->child_count; i++) {
+        const TintaElement *tag = element->children[i];
+        TintaStr8 label8 = {0};
+        TintaStr16 label = {0};
+        SIZE size;
+        if (!tag->text || !tag->text[0]) continue;
+        if (!tinta_str8_append(&label8, "#", 1) ||
+            !tinta_str8_append(&label8, tag->text, strlen(tag->text)) ||
+            !tinta_utf8_to_utf16(label8.data, label8.len, &label)) {
+            tinta_str8_destroy(&label8);
+            tinta_str16_destroy(&label);
+            return false;
+        }
+        size = measure(app, app->small_format, label.data, label.len);
+        if (x + size.cx + pad * 2 > right && x > left) {
+            x = left;
+            *y += chip_h + gap;
+        }
+        if (!add_rect(app, x, *y, x + size.cx + pad * 2, *y + chip_h,
+                      app->theme->code_background, scale(app, 8), false, 0) ||
+            !append_run_ex(app, label.data, label.len, app->small_format,
+                           app->theme->accent, x + pad,
+                           *y + (chip_h - size.cy) * 0.5f, NULL, false, NULL)) {
+            tinta_str8_destroy(&label8);
+            tinta_str16_destroy(&label);
+            return false;
+        }
+        x += size.cx + pad * 2 + gap;
+        tinta_str8_destroy(&label8);
+        tinta_str16_destroy(&label);
+    }
+    *y += chip_h + scale(app, 14);
+    return true;
+}
+
+static RECT fit_button_rect(const TintaApp *app, float left, float top,
+                            float right) {
+    LONG width = (LONG)scale(app, 44);
+    LONG height = (LONG)scale(app, 22);
+    LONG padding = (LONG)scale(app, 8);
+    LONG copy_slot = (LONG)scale(app, 78) + (LONG)scale(app, 6);
+    RECT result;
+    result.right = (LONG)minf(right, app->scroll_x + viewport_width(app)) -
+                   padding - copy_slot;
+    result.left = result.right - width;
+    result.top = (LONG)top + padding;
+    result.bottom = result.top + height;
+    (void)left;
+    return result;
+}
+
 static bool layout_element(TintaApp *app, const TintaElement *element,
                            float *y, float left, float right) {
     if (!add_scroll_anchor(app, element, *y)) return false;
@@ -3147,12 +4116,17 @@ static bool layout_element(TintaApp *app, const TintaElement *element,
 #else
             return layout_code(app, element, y, left, right);
 #endif
+        case TINTA_ELEMENT_FRONTMATTER:
+            return layout_frontmatter(app, element, y, left, right);
         case TINTA_ELEMENT_BLOCK_QUOTE: {
             float top = *y;
             uint32_t bar_color = app->theme->quote;
+            LayoutSnapshot content_start;
+            float content_bottom;
+            size_t i;
             if(element->alert_kind) {
                 static const wchar_t *names[] = {
-                    L"", L"\x24d8  Note", L"\x2605  Tip",
+                    L"", L"\x24d8  Note", L"\U0001F4A1  Tip",
                     L"\x2757  Important", L"\x26a0  Warning",
                     L"\x26d4  Caution"
                 };
@@ -3173,9 +4147,21 @@ static bool layout_element(TintaApp *app, const TintaElement *element,
                                 left+scale(app,18),*y,NULL,&label)) return false;
                 *y += label ? label->height + scale(app,4) : scale(app,24);
             }
+            content_start = take_snapshot(app);
             if (!layout_children(app, element, y, left + scale(app, 18), right)) return false;
+            content_bottom = top;
+            for (i = content_start.text_runs; i < app->text_runs.len; i++) {
+                const TintaTextRun *run = TINTA_VEC_PTR(
+                    TintaTextRun, app->text_runs, i);
+                content_bottom = maxf(content_bottom, run->y + run->height);
+            }
+            for (i = content_start.rects; i < app->rects.len; i++) {
+                const TintaDrawRect *rect = TINTA_VEC_PTR(
+                    TintaDrawRect, app->rects, i);
+                content_bottom = maxf(content_bottom, (float)rect->rect.bottom);
+            }
             return add_rect(app, left, top, left + scale(app, 4),
-                            *y - scale(app, 6), bar_color, 0, false, 0);
+                            minf(*y, content_bottom), bar_color, 0, false, 0);
         }
         case TINTA_ELEMENT_LIST: return layout_list(app, element, y, left, right);
         /* MD4C omits paragraph wrappers for tight list items, so treat the
@@ -3532,6 +4518,30 @@ int tinta_svg_block_at(const TintaApp *app, int x, int y) {
     return -1;
 }
 
+bool tinta_toggle_fit_at(TintaApp *app, int x, int y) {
+    float document_x;
+    float document_y;
+    size_t i;
+    if (!app) return false;
+    document_x = x - viewport_x(app) + app->scroll_x;
+    document_y = y + app->scroll_y;
+    for (i = 0; i < app->fit_states.len; i++) {
+        TintaFitState *state = TINTA_VEC_PTR(TintaFitState, app->fit_states, i);
+        if (!state->candidate || state->button.right <= state->button.left)
+            continue;
+        if (document_x >= state->button.left &&
+            document_x <= state->button.right &&
+            document_y >= state->button.top &&
+            document_y <= state->button.bottom) {
+            state->fitted = !state->fitted;
+            app->layout_dirty = true;
+            InvalidateRect(app->hwnd, NULL, FALSE);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool tinta_svg_button_at(const TintaApp *app, int x, int y) {
     int index = tinta_svg_block_at(app, x, y);
     float document_x = x - viewport_x(app) + app->scroll_x;
@@ -3561,6 +4571,24 @@ bool tinta_document_button_at(const TintaApp *app, int x, int y) {
     return button.left >= app->scroll_x &&
            document_x >= button.left && document_x <= button.right &&
            document_y >= button.top && document_y <= button.bottom;
+}
+
+bool tinta_document_copy_hover_at(const TintaApp *app, int x, int y) {
+    float document_x;
+    float document_y;
+    RECT button;
+    if (!app || !app->document_copy_button_enabled || !app->tracking_mouse)
+        return false;
+    button = document_button_rect(app);
+    if (button.left < app->scroll_x ||
+        button.bottom <= app->scroll_y ||
+        button.top >= app->scroll_y + app->height)
+        return false;
+    document_x = x - viewport_x(app) + app->scroll_x;
+    document_y = y + app->scroll_y;
+    return document_x >= app->scroll_x &&
+           document_x <= app->scroll_x + viewport_width(app) &&
+           document_y >= 0 && document_y <= scale(app, 40);
 }
 
 static D2D1_COLOR_F d2d_color(uint32_t color) {
@@ -3873,18 +4901,113 @@ static void draw_path_item(TintaApp *app, const TintaDrawPath *item,
     ID2D1PathGeometry *geometry = NULL;
     ID2D1GeometrySink *sink = NULL;
     D2D1_BEZIER_SEGMENT *segments = NULL;
-    const D2D1_POINT_2F *source;
+    const D2D1_POINT_2F *source = NULL;
     D2D1_POINT_2F start;
     size_t segment_count;
     size_t i;
     float minimum_y = FLT_MAX;
     float maximum_y = -FLT_MAX;
     HRESULT hr;
-    if (item->point_count < 4 || ((item->point_count - 1) % 3) != 0 ||
-        item->point_offset + item->point_count > app->path_points.len)
+    if (item->slice) {
+        float cx = vx + item->cx;
+        float cy = item->cy - scroll;
+        float a0 = item->a0;
+        float a1 = item->a1;
+        float sweep = a1 - a0;
+        D2D1_POINT_2F origin = {cx, cy};
+        D2D1_POINT_2F arc_pts[32];
+        UINT steps;
+        UINT s;
+        if (cy + item->radius < 0 || cy - item->radius > app->height) return;
+        steps = 24;
+        if (fabsf(sweep) < 0.0001f) return;
+        for (s = 0; s <= steps; s++) {
+            float t = a0 + sweep * (float)s / (float)steps;
+            arc_pts[s].x = cx + item->radius * cosf(t);
+            arc_pts[s].y = cy + item->radius * sinf(t);
+        }
+        hr = app->d2d_factory->lpVtbl->CreatePathGeometry(
+            app->d2d_factory, &geometry);
+        if (SUCCEEDED(hr)) hr = geometry->lpVtbl->Open(geometry, &sink);
+        if (SUCCEEDED(hr)) {
+            sink->lpVtbl->BeginFigure(sink, origin, D2D1_FIGURE_BEGIN_FILLED);
+            sink->lpVtbl->AddLines(sink, arc_pts, steps + 1);
+            sink->lpVtbl->EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+            hr = sink->lpVtbl->Close(sink);
+        }
+        if (SUCCEEDED(hr)) {
+            set_brush_alpha(app, item->color, item->opacity);
+            if (item->filled)
+                app->render_target->lpVtbl->FillGeometry(
+                    app->render_target, (ID2D1Geometry *)geometry,
+                    (ID2D1Brush *)app->brush, NULL);
+            if (item->stroke > 0)
+                app->render_target->lpVtbl->DrawGeometry(
+                    app->render_target, (ID2D1Geometry *)geometry,
+                    (ID2D1Brush *)app->brush, item->stroke,
+                    item->dashed ? mermaid_dashed_stroke(app) : NULL);
+        }
+        if (sink) sink->lpVtbl->Release(sink);
+        if (geometry) geometry->lpVtbl->Release(geometry);
+        return;
+    }
+    if (item->point_offset + item->point_count > app->path_points.len)
         return;
     source = (const D2D1_POINT_2F *)app->path_points.data +
              item->point_offset;
+    if (item->filled || item->closed ||
+        item->point_count < 4 || ((item->point_count - 1) % 3) != 0) {
+        if (item->point_count < 2) return;
+        for (i = 0; i < item->point_count; i++) {
+            minimum_y = minf(minimum_y, source[i].y - scroll);
+            maximum_y = maxf(maximum_y, source[i].y - scroll);
+        }
+        if (maximum_y < 0 || minimum_y > app->height) return;
+        hr = app->d2d_factory->lpVtbl->CreatePathGeometry(
+            app->d2d_factory, &geometry);
+        if (SUCCEEDED(hr)) hr = geometry->lpVtbl->Open(geometry, &sink);
+        if (SUCCEEDED(hr)) {
+            D2D1_POINT_2F first = {vx + source[0].x, source[0].y - scroll};
+            sink->lpVtbl->BeginFigure(
+                sink, first,
+                item->filled ? D2D1_FIGURE_BEGIN_FILLED :
+                               D2D1_FIGURE_BEGIN_HOLLOW);
+            if (item->point_count > 1) {
+                D2D1_POINT_2F *rest = (D2D1_POINT_2F *)malloc(
+                    (item->point_count - 1) * sizeof(*rest));
+                if (rest) {
+                    for (i = 1; i < item->point_count; i++) {
+                        rest[i - 1].x = vx + source[i].x;
+                        rest[i - 1].y = source[i].y - scroll;
+                    }
+                    sink->lpVtbl->AddLines(
+                        sink, rest, (UINT)(item->point_count - 1));
+                    free(rest);
+                }
+            }
+            sink->lpVtbl->EndFigure(
+                sink, item->closed || item->filled ?
+                    D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+            hr = sink->lpVtbl->Close(sink);
+        }
+        if (SUCCEEDED(hr)) {
+            set_brush_alpha(app, item->color, item->opacity);
+            if (item->filled)
+                app->render_target->lpVtbl->FillGeometry(
+                    app->render_target, (ID2D1Geometry *)geometry,
+                    (ID2D1Brush *)app->brush, NULL);
+            if (item->stroke > 0)
+                app->render_target->lpVtbl->DrawGeometry(
+                    app->render_target, (ID2D1Geometry *)geometry,
+                    (ID2D1Brush *)app->brush, item->stroke,
+                    item->dashed ? mermaid_dashed_stroke(app) : NULL);
+        }
+        if (sink) sink->lpVtbl->Release(sink);
+        if (geometry) geometry->lpVtbl->Release(geometry);
+        return;
+    }
+    if (item->point_count < 4 || ((item->point_count - 1) % 3) != 0)
+        return;
     for (i = 0; i < item->point_count; i++) {
         minimum_y = minf(minimum_y, source[i].y - scroll);
         maximum_y = maxf(maximum_y, source[i].y - scroll);
@@ -4559,6 +5682,41 @@ void tinta_render(TintaApp *app) {
             draw_details_chevron(app,
                 TINTA_VEC_PTR(TintaDetailsBlock, app->details_blocks, i),
                 i, vx, scroll);
+        for (i = 0; i < app->fit_states.len; i++) {
+            TintaFitState *fit = TINTA_VEC_PTR(TintaFitState, app->fit_states, i);
+            D2D1_RECT_F button;
+            const wchar_t *label;
+            IDWriteTextLayout *text = NULL;
+            TintaDWriteTextMetrics metrics;
+            if (!fit->candidate || !fit->button.right) continue;
+            button = (D2D1_RECT_F){
+                vx + fit->button.left - app->scroll_x,
+                fit->button.top - scroll,
+                vx + fit->button.right - app->scroll_x,
+                fit->button.bottom - scroll
+            };
+            {
+                D2D1_ROUNDED_RECT rounded = {button, 4, 4};
+                set_brush_alpha(app, app->theme->code_background, 0.95f);
+                app->render_target->lpVtbl->FillRoundedRectangle(
+                    app->render_target, &rounded, (ID2D1Brush *)app->brush);
+            }
+            label = fit->fitted ? L"1:1" : L"Fit";
+            if (create_text_layout(app, app->chrome_format, label, wcslen(label),
+                                   button.right - button.left, &text, &metrics)) {
+                D2D1_POINT_2F origin = {
+                    button.left,
+                    button.top + (button.bottom - button.top - metrics.height) * 0.5f
+                };
+                text->lpVtbl->SetTextAlignment(
+                    text, TINTA_DWRITE_TEXT_ALIGNMENT_CENTER);
+                set_brush_alpha(app, app->theme->text, 1.0f);
+                tinta_draw_text_layout(app, origin, text,
+                    (ID2D1Brush *)app->brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                text->lpVtbl->Release(text);
+            }
+        }
         if (app->search_query.len && app->viewer_search_matches.len) {
             size_t match_index = 0;
             size_t run_index = 0;
@@ -4687,8 +5845,11 @@ void tinta_render(TintaApp *app) {
                           app->notice_code_block < 0 &&
                           app->notice_mermaid_block < 0 &&
                           app->notice_svg_block < 0;
+            bool hovered = tinta_document_copy_hover_at(
+                app, app->mouse_x, app->mouse_y);
             if (document_button.left >= app->scroll_x &&
-                button.bottom > 0 && button.top < app->height)
+                button.bottom > 0 && button.top < app->height &&
+                (hovered || copied))
                 draw_copy_button(app, button, copied,
                     tinta_document_button_at(
                         app, app->mouse_x, app->mouse_y));

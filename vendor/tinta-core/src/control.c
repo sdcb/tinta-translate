@@ -2,6 +2,7 @@
 #include "internal/editor.h"
 #include "internal/uia_provider.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -100,6 +101,8 @@ static bool control_reentrant_message_allowed(UINT message) {
         case TMM_GETSCROLLPOS:
         case TMM_GETCONTENTSIZE:
         case TMM_GETFINDSTATE:
+        case TMM_GETHEADINGCOUNT:
+        case TMM_GETHEADING:
         case TMM_GETSELECTION:
         case TMM_GETAUTOSIZE:
         case TMM_GETVERSION:
@@ -181,15 +184,25 @@ bool tinta_control_set_custom_theme(TintaControl *control,
                                     const TintaThemeSpec *theme) {
     int old_index;
     const TintaTheme *old_theme;
-    if (!control || !theme || theme->cb_size < sizeof(*theme) ||
+    if (!control || !theme ||
+        theme->cb_size < offsetof(TintaThemeSpec, syntax_control) +
+            sizeof(theme->syntax_control) ||
         !theme->font_family || !theme->code_font_family)
         return false;
     wcsncpy_s(control->custom_font, LF_FACESIZE,
               theme->font_family, _TRUNCATE);
     wcsncpy_s(control->custom_code_font, LF_FACESIZE,
               theme->code_font_family, _TRUNCATE);
+    control->custom_heading_font[0] = 0;
+    if (theme->cb_size >= offsetof(TintaThemeSpec, heading_font_family) +
+            sizeof(theme->heading_font_family) &&
+        theme->heading_font_family && theme->heading_font_family[0])
+        wcsncpy_s(control->custom_heading_font, LF_FACESIZE,
+                  theme->heading_font_family, _TRUNCATE);
     control->custom_theme.name = L"Custom";
     control->custom_theme.font_family = control->custom_font;
+    control->custom_theme.heading_font_family =
+        control->custom_heading_font[0] ? control->custom_heading_font : NULL;
     control->custom_theme.code_font_family = control->custom_code_font;
     control->custom_theme.dark = theme->dark != FALSE;
     control->custom_theme.background = theme->background;
@@ -197,6 +210,10 @@ bool tinta_control_set_custom_theme(TintaControl *control,
     control->custom_theme.heading = theme->heading;
     control->custom_theme.link = theme->link;
     control->custom_theme.code = theme->code;
+    control->custom_theme.inline_code =
+        (theme->cb_size >= offsetof(TintaThemeSpec, inline_code) +
+             sizeof(theme->inline_code) &&
+         theme->inline_code) ? theme->inline_code : theme->code;
     control->custom_theme.code_background = theme->code_background;
     control->custom_theme.quote = theme->quote;
     control->custom_theme.accent = theme->accent;
@@ -261,6 +278,8 @@ static bool control_initialize_state(TintaControl *control, HWND hwnd) {
     control->options.flags = tinta_control_default_option_flags();
     control->view.document_copy_button_enabled =
         (control->options.flags & TINTA_OPTION_DOCUMENT_COPY_BUTTON) != 0;
+    control->view.heading_rules_enabled =
+        (control->options.flags & TINTA_OPTION_HEADING_RULES) != 0;
     control->limits = tinta_control_default_limits();
     control->view.max_document_bytes = control->limits.max_document_bytes;
     control->view.max_ast_nodes = control->limits.max_ast_nodes;

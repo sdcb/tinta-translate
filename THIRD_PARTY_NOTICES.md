@@ -3,7 +3,7 @@
 ## Tinta Core
 
 Vendored from local revision
-0eb4c0f65ca3034625e881f16c1d6ec3b6e73bc6.
+781cdcbb470e86f901745e1b09f3d067c5294136.
 
 License: vendor/tinta-core/LICENSE
 

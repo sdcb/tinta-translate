@@ -15,6 +15,7 @@ typedef struct TintaControl {
     TintaTheme custom_theme;
     wchar_t custom_font[LF_FACESIZE];
     wchar_t custom_code_font[LF_FACESIZE];
+    wchar_t custom_heading_font[LF_FACESIZE];
     DWORD find_flags;
     bool use_system_theme;
     bool redraw_enabled;

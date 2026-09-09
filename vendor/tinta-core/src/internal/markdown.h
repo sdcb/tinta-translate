@@ -39,7 +39,8 @@ typedef enum TintaElementType {
     TINTA_ELEMENT_STRIKETHROUGH,
     TINTA_ELEMENT_DETAILS,
     TINTA_ELEMENT_SUMMARY,
-    TINTA_ELEMENT_DETAILS_END
+    TINTA_ELEMENT_DETAILS_END,
+    TINTA_ELEMENT_FRONTMATTER
 } TintaElementType;
 
 typedef struct TintaElement TintaElement;

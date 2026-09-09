@@ -7,7 +7,8 @@ DWORD tinta_control_default_option_flags(void) {
     DWORD flags = TINTA_OPTION_SELECTION |
                   TINTA_OPTION_KEYBOARD_NAVIGATION |
                   TINTA_OPTION_OPEN_UNHANDLED_LINKS |
-                  TINTA_OPTION_MOUSE_ZOOM;
+                  TINTA_OPTION_MOUSE_ZOOM |
+                  TINTA_OPTION_HEADING_RULES;
 #if TINTA_ENABLE_REMOTE_IMAGES
     flags |= TINTA_OPTION_REMOTE_IMAGES;
 #endif
@@ -22,7 +23,8 @@ DWORD tinta_control_supported_option_flags(void) {
                   TINTA_OPTION_KEYBOARD_NAVIGATION |
                   TINTA_OPTION_OPEN_UNHANDLED_LINKS |
                   TINTA_OPTION_MOUSE_ZOOM |
-                  TINTA_OPTION_DOCUMENT_COPY_BUTTON;
+                  TINTA_OPTION_DOCUMENT_COPY_BUTTON |
+                  TINTA_OPTION_HEADING_RULES;
 #if TINTA_ENABLE_REMOTE_IMAGES
     flags |= TINTA_OPTION_REMOTE_IMAGES;
 #endif
@@ -103,6 +105,13 @@ LRESULT tinta_control_dispatch_api(TintaControl *control, UINT message,
                 view->selection_anchor = view->selection_focus = 0;
                 view->selecting = false;
                 tinta_control_reset_multi_click(control);
+            }
+            if ((old_flags ^ control->options.flags) &
+                TINTA_OPTION_HEADING_RULES) {
+                view->heading_rules_enabled =
+                    (control->options.flags & TINTA_OPTION_HEADING_RULES) != 0;
+                view->layout_dirty = true;
+                InvalidateRect(view->hwnd, NULL, FALSE);
             }
             if ((old_flags ^ control->options.flags) &
                 TINTA_OPTION_DOCUMENT_COPY_BUTTON) {

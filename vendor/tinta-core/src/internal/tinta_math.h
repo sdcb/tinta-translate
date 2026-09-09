@@ -29,8 +29,25 @@ typedef enum TintaMathTextStyle {
     TINTA_MATH_STYLE_MONO,
     TINTA_MATH_STYLE_TEXT,
     TINTA_MATH_STYLE_DISPLAY,
-    TINTA_MATH_STYLE_SCRIPT
+    TINTA_MATH_STYLE_SCRIPT,
+    TINTA_MATH_STYLE_SCRIPTSCRIPT,
+    TINTA_MATH_STYLE_BLACKBOARD,
+    TINTA_MATH_STYLE_CALLIGRAPHIC,
+    TINTA_MATH_STYLE_FRAKTUR,
+    TINTA_MATH_STYLE_SYMBOL
 } TintaMathTextStyle;
+
+#define TINTA_MATH_FLAG_SMALL 1u
+#define TINTA_MATH_FLAG_CASES 2u
+#define TINTA_MATH_FLAG_ALIGNED 4u
+#define TINTA_MATH_FLAG_GATHERED 8u
+#define TINTA_MATH_FLAG_RCASES 16u
+
+typedef enum TintaMathLimitsMode {
+    TINTA_MATH_LIMITS_AUTO,
+    TINTA_MATH_LIMITS_LIMITS,
+    TINTA_MATH_LIMITS_NOLIMITS
+} TintaMathLimitsMode;
 
 typedef struct TintaMathNode TintaMathNode;
 
@@ -40,6 +57,7 @@ struct TintaMathNode {
     char *aux;
     float space_em;
     TintaMathTextStyle style;
+    TintaMathLimitsMode limits_mode;
     bool large_operator;
     TintaMathNode *a;
     TintaMathNode *b;
@@ -49,6 +67,9 @@ struct TintaMathNode {
     size_t child_capacity;
     size_t rows;
     size_t columns;
+    char *spec;
+    uint32_t flags;
+    uint32_t hlines;
 };
 
 typedef struct TintaMathParseResult {

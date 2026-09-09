@@ -11,6 +11,7 @@
 #include "features.h"
 #if TINTA_ENABLE_MERMAID
 #include "mermaid.h"
+#include "mermaid_ext.h"
 #endif
 #if TINTA_ENABLE_MATH
 #include "math_layout.h"
@@ -33,6 +34,7 @@ extern "C" {
 typedef struct TintaTheme {
     const wchar_t *name;
     const wchar_t *font_family;
+    const wchar_t *heading_font_family;
     const wchar_t *code_font_family;
     bool dark;
     uint32_t background;
@@ -40,6 +42,7 @@ typedef struct TintaTheme {
     uint32_t heading;
     uint32_t link;
     uint32_t code;
+    uint32_t inline_code;
     uint32_t code_background;
     uint32_t quote;
     uint32_t accent;
@@ -122,6 +125,14 @@ typedef struct TintaDrawPath {
     float stroke;
     float opacity;
     bool dashed;
+    bool filled;
+    bool closed;
+    bool slice;
+    float cx;
+    float cy;
+    float radius;
+    float a0;
+    float a1;
     unsigned char layer;
     size_t horizontal_region;
 } TintaDrawPath;
@@ -176,7 +187,8 @@ typedef enum TintaHorizontalRegionKind {
     TINTA_HORIZONTAL_MERMAID,
     TINTA_HORIZONTAL_SVG,
     TINTA_HORIZONTAL_DETAILS,
-    TINTA_HORIZONTAL_MATH
+    TINTA_HORIZONTAL_MATH,
+    TINTA_HORIZONTAL_TABLE
 } TintaHorizontalRegionKind;
 
 typedef struct TintaHorizontalRegion {
@@ -209,6 +221,15 @@ typedef struct TintaBlockCollapseState {
     float target;
     bool animating;
 } TintaBlockCollapseState;
+
+typedef struct TintaFitState {
+    TintaHorizontalRegionKind kind;
+    size_t source_offset;
+    size_t ordinal;
+    bool fitted;
+    bool candidate;
+    RECT button;
+} TintaFitState;
 
 typedef struct TintaHeading {
     wchar_t *text;
@@ -328,6 +349,7 @@ struct TintaApp {
     ID2D1StrokeStyle *dashed_stroke;
     IDWriteFactory *dwrite_factory;
     IDWriteFontFallback *font_fallback;
+    IDWriteTextAnalyzer *text_analyzer;
     IWICImagingFactory *wic_factory;
     IDWriteTextFormat *body_format;
     IDWriteTextFormat *bold_format;
@@ -413,6 +435,8 @@ struct TintaApp {
     int hovered_svg_block;
     bool tracking_mouse;
     bool document_copy_button_enabled;
+    bool heading_rules_enabled;
+    TintaVec fit_states;
     TintaNoticeKind notice_kind;
     int notice_code_block;
     int notice_mermaid_block;
@@ -519,6 +543,7 @@ bool tinta_copy_code_at(TintaApp *app, int x, int y, bool *copied);
 bool tinta_copy_mermaid_at(TintaApp *app, int x, int y, bool *copied);
 bool tinta_copy_svg_at(TintaApp *app, int x, int y, bool *copied);
 bool tinta_copy_document_at(TintaApp *app, int x, int y, bool *copied);
+bool tinta_document_copy_hover_at(const TintaApp *app, int x, int y);
 bool tinta_document_button_at(const TintaApp *app, int x, int y);
 int tinta_code_block_at(const TintaApp *app, int x, int y);
 bool tinta_code_button_at(const TintaApp *app, int x, int y);
@@ -526,6 +551,7 @@ int tinta_mermaid_block_at(const TintaApp *app, int x, int y);
 bool tinta_mermaid_button_at(const TintaApp *app, int x, int y);
 int tinta_svg_block_at(const TintaApp *app, int x, int y);
 bool tinta_svg_button_at(const TintaApp *app, int x, int y);
+bool tinta_toggle_fit_at(TintaApp *app, int x, int y);
 bool tinta_jump_to_internal_link(TintaApp *app, const char *url);
 
 bool tinta_image_resource_get(TintaApp *app, const char *url,

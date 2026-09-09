@@ -4,6 +4,7 @@
 #include <windowsx.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wctype.h>
@@ -1560,7 +1561,10 @@ static bool editor_apply_theme(TintaEditor *editor, int index) {
 
 static bool editor_apply_custom_theme(TintaEditor *editor,
                                       const TintaThemeSpec *theme) {
-    if (!theme || theme->cb_size < sizeof(*theme) || !theme->font_family)
+    if (!theme ||
+        theme->cb_size < offsetof(TintaThemeSpec, syntax_control) +
+            sizeof(theme->syntax_control) ||
+        !theme->font_family)
         return false;
     editor->use_system_theme = false;
     editor->background_color = theme->background;

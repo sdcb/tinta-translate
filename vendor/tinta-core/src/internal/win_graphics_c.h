@@ -150,12 +150,43 @@ typedef struct TintaDWriteClusterMetrics {
     UINT16 padding : 11;
 } TintaDWriteClusterMetrics;
 
+typedef struct TintaDWriteLineMetrics {
+    UINT32 length;
+    UINT32 trailingWhitespaceLength;
+    UINT32 newlineLength;
+    FLOAT height;
+    FLOAT baseline;
+    BOOL isTrimmed;
+} TintaDWriteLineMetrics;
+
+typedef enum TintaDWriteBreakCondition {
+    TINTA_DWRITE_BREAK_CONDITION_NEUTRAL = 0,
+    TINTA_DWRITE_BREAK_CONDITION_CAN_BREAK = 1,
+    TINTA_DWRITE_BREAK_CONDITION_MAY_NOT_BREAK = 2,
+    TINTA_DWRITE_BREAK_CONDITION_MUST_BREAK = 3
+} TintaDWriteBreakCondition;
+
+typedef struct TintaDWriteLineBreakpoint {
+    UINT8 breakConditionBefore : 2;
+    UINT8 breakConditionAfter : 2;
+    UINT8 isWhitespace : 1;
+    UINT8 isSoftHyphen : 1;
+    UINT8 padding : 2;
+} TintaDWriteLineBreakpoint;
+
+typedef enum TintaDWriteReadingDirection {
+    TINTA_DWRITE_READING_DIRECTION_LEFT_TO_RIGHT = 0
+} TintaDWriteReadingDirection;
+
 typedef struct IDWriteFactory IDWriteFactory;
 typedef struct IDWriteFactory2 IDWriteFactory2;
 typedef struct IDWriteFontFallback IDWriteFontFallback;
 typedef struct IDWriteFontFallbackBuilder IDWriteFontFallbackBuilder;
 typedef struct IDWriteRenderingParams IDWriteRenderingParams;
 typedef struct IDWriteTextLayout2 IDWriteTextLayout2;
+typedef struct IDWriteTextAnalyzer IDWriteTextAnalyzer;
+typedef struct IDWriteTextAnalysisSource IDWriteTextAnalysisSource;
+typedef struct IDWriteTextAnalysisSink IDWriteTextAnalysisSink;
 typedef struct ID2D1DeviceContext5 ID2D1DeviceContext5;
 typedef struct ID2D1SvgDocument ID2D1SvgDocument;
 typedef void (STDMETHODCALLTYPE *TintaComMethod)(void);
@@ -186,10 +217,66 @@ typedef struct TintaIDWriteFactoryVtbl {
     HRESULT (STDMETHODCALLTYPE *CreateTextLayout)(
         IDWriteFactory *, const WCHAR *, UINT32, IDWriteTextFormat *, FLOAT,
         FLOAT, IDWriteTextLayout **);
+    TintaComMethod unused_after_create_text_layout[2];
+    HRESULT (STDMETHODCALLTYPE *CreateTextAnalyzer)(
+        IDWriteFactory *, IDWriteTextAnalyzer **);
 } TintaIDWriteFactoryVtbl;
 
 struct IDWriteFactory {
     const TintaIDWriteFactoryVtbl *lpVtbl;
+};
+
+typedef struct TintaIDWriteTextAnalyzerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDWriteTextAnalyzer *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDWriteTextAnalyzer *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDWriteTextAnalyzer *);
+    TintaComMethod unused_before_line_breakpoints[3];
+    HRESULT (STDMETHODCALLTYPE *AnalyzeLineBreakpoints)(
+        IDWriteTextAnalyzer *, IDWriteTextAnalysisSource *, UINT32, UINT32,
+        IDWriteTextAnalysisSink *);
+} TintaIDWriteTextAnalyzerVtbl;
+
+struct IDWriteTextAnalyzer {
+    const TintaIDWriteTextAnalyzerVtbl *lpVtbl;
+};
+
+typedef struct TintaIDWriteTextAnalysisSourceVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDWriteTextAnalysisSource *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDWriteTextAnalysisSource *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDWriteTextAnalysisSource *);
+    HRESULT (STDMETHODCALLTYPE *GetTextAtPosition)(
+        IDWriteTextAnalysisSource *, UINT32, const WCHAR **, UINT32 *);
+    HRESULT (STDMETHODCALLTYPE *GetTextBeforePosition)(
+        IDWriteTextAnalysisSource *, UINT32, const WCHAR **, UINT32 *);
+    TintaDWriteReadingDirection (STDMETHODCALLTYPE *GetParagraphReadingDirection)(
+        IDWriteTextAnalysisSource *);
+    HRESULT (STDMETHODCALLTYPE *GetLocaleName)(
+        IDWriteTextAnalysisSource *, UINT32, UINT32 *, const WCHAR **);
+    HRESULT (STDMETHODCALLTYPE *GetNumberSubstitution)(
+        IDWriteTextAnalysisSource *, UINT32, UINT32 *, void **);
+} TintaIDWriteTextAnalysisSourceVtbl;
+
+struct IDWriteTextAnalysisSource {
+    const TintaIDWriteTextAnalysisSourceVtbl *lpVtbl;
+};
+
+typedef struct TintaIDWriteTextAnalysisSinkVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IDWriteTextAnalysisSink *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IDWriteTextAnalysisSink *);
+    ULONG (STDMETHODCALLTYPE *Release)(IDWriteTextAnalysisSink *);
+    HRESULT (STDMETHODCALLTYPE *SetScriptAnalysis)(
+        IDWriteTextAnalysisSink *, UINT32, UINT32, const void *);
+    HRESULT (STDMETHODCALLTYPE *SetLineBreakpoints)(
+        IDWriteTextAnalysisSink *, UINT32, UINT32,
+        const TintaDWriteLineBreakpoint *);
+    HRESULT (STDMETHODCALLTYPE *SetBidiLevel)(
+        IDWriteTextAnalysisSink *, UINT32, UINT32, UINT8, UINT8);
+    HRESULT (STDMETHODCALLTYPE *SetNumberSubstitution)(
+        IDWriteTextAnalysisSink *, UINT32, UINT32, void *);
+} TintaIDWriteTextAnalysisSinkVtbl;
+
+struct IDWriteTextAnalysisSink {
+    const TintaIDWriteTextAnalysisSinkVtbl *lpVtbl;
 };
 
 typedef struct TintaIDWriteTextFormatVtbl {
@@ -229,7 +316,9 @@ typedef struct TintaIDWriteTextLayoutVtbl {
     TintaComMethod GetFontStretch;
     FLOAT (STDMETHODCALLTYPE *GetFontSize)(IDWriteTextLayout *);
     TintaComMethod unused_format_tail[2];
-    TintaComMethod unused_layout_before_metrics[32];
+    TintaComMethod unused_layout_before_line_metrics[31];
+    HRESULT (STDMETHODCALLTYPE *GetLineMetrics)(
+        IDWriteTextLayout *, TintaDWriteLineMetrics *, UINT32, UINT32 *);
     HRESULT (STDMETHODCALLTYPE *GetMetrics)(IDWriteTextLayout *, TintaDWriteTextMetrics *);
     TintaComMethod GetOverhangMetrics;
     HRESULT (STDMETHODCALLTYPE *GetClusterMetrics)(
@@ -506,6 +595,18 @@ static const IID TINTA_IID_IDWRITE_FACTORY2 = {
 
 static const IID TINTA_IID_IDWRITE_TEXT_LAYOUT2 = {
     0x1093c18f, 0x8d5e, 0x43f0, {0xb0, 0x64, 0x09, 0x17, 0x31, 0x1b, 0x52, 0x5e}
+};
+
+static const IID TINTA_IID_IDWRITE_TEXT_ANALYSIS_SOURCE = {
+    0x688e1a58, 0x5094, 0x4096, {0x80, 0xb3, 0x4d, 0x50, 0x46, 0x30, 0x03, 0x12}
+};
+
+static const IID TINTA_IID_IDWRITE_TEXT_ANALYSIS_SINK = {
+    0x5810cd44, 0x0ca0, 0x4701, {0xb3, 0xfa, 0xbe, 0xc5, 0x18, 0x2a, 0xe4, 0xf6}
+};
+
+static const IID TINTA_IID_IUNKNOWN = {
+    0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
 };
 
 static const IID TINTA_IID_ID2D1_DEVICE_CONTEXT = {

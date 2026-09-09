@@ -20,6 +20,8 @@ typedef struct ParserContext {
     size_t max_depth;
 } ParserContext;
 
+static int html_is_font_wrapper(const char *text, size_t size);
+
 static _Thread_local size_t current_node_limit;
 static _Thread_local size_t current_node_count;
 
@@ -376,6 +378,8 @@ static int text_callback(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size,
     }
     switch (type) {
         case MD_TEXT_HTML:
+            if (html_is_font_wrapper(text, size)) return 0;
+            /* fall through */
         case MD_TEXT_NORMAL:
         case MD_TEXT_CODE:
             if (!context_append_text(context, text, size, source)) goto failed;
@@ -405,6 +409,292 @@ static void remove_children(TintaElement *parent, size_t index, size_t count) {
     memmove(parent->children + index, parent->children + index + count,
             (parent->child_count - index - count) * sizeof(*parent->children));
     parent->child_count -= count;
+}
+
+static bool is_emoji_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '+' || c == '-';
+}
+
+static const char *emoji_for(const char *name, size_t length) {
+    static const struct { const char *name; const char *utf8; } table[] = {
+        {"+1", "\xF0\x9F\x91\x8D"}, {"-1", "\xF0\x9F\x91\x8E"},
+        {"100", "\xF0\x9F\x92\xAF"}, {"airplane", "\xE2\x9C\x88\xEF\xB8\x8F"},
+        {"bulb", "\xF0\x9F\x92\xA1"}, {"fire", "\xF0\x9F\x94\xA5"},
+        {"heart", "\xE2\x9D\xA4\xEF\xB8\x8F"}, {"rocket", "\xF0\x9F\x9A\x80"},
+        {"smile", "\xF0\x9F\x98\x84"}, {"tada", "\xF0\x9F\x8E\x89"},
+        {"warning", "\xE2\x9A\xA0\xEF\xB8\x8F"}, {"zap", "\xE2\x9A\xA1"},
+        {"checkered_flag", "\xF0\x9F\x8F\x81"},
+        {"white_check_mark", "\xE2\x9C\x85"},
+        {"x", "\xE2\x9D\x8C"}, {"star", "\xE2\xAD\x90"},
+        {"eyes", "\xF0\x9F\x91\x80"}, {"thumbsup", "\xF0\x9F\x91\x8D"},
+        {"thumbsdown", "\xF0\x9F\x91\x8E"}, {"wave", "\xF0\x9F\x91\x8B"},
+        {"boom", "\xF0\x9F\x92\xA5"}, {"sparkles", "\xE2\x9C\xA8"},
+        {"book", "\xF0\x9F\x93\x96"}, {"bug", "\xF0\x9F\x90\x9B"},
+        {"computer", "\xF0\x9F\x92\xBB"}, {"memo", "\xF0\x9F\x93\x9D"},
+        {"package", "\xF0\x9F\x93\xA6"}, {"penguin", "\xF0\x9F\x90\xA7"},
+        {"pizza", "\xF0\x9F\x8D\x95"}, {"tulip", "\xF0\x9F\x8C\xB7"},
+        {"unicorn", "\xF0\x9F\xA6\x84"}, {"wink", "\xF0\x9F\x98\x89"},
+        {"zzz", "\xF0\x9F\x92\xA4"}, {"ok", "\xF0\x9F\x86\x97"},
+        {"new", "\xF0\x9F\x86\x95"}, {"link", "\xF0\x9F\x94\x97"},
+        {NULL, NULL}
+    };
+    size_t i;
+    for (i = 0; table[i].name; i++)
+        if (strlen(table[i].name) == length &&
+            memcmp(table[i].name, name, length) == 0)
+            return table[i].utf8;
+    return NULL;
+}
+
+static void split_emoji_shortcodes(TintaElement *parent) {
+    size_t i;
+    if (!parent) return;
+    if (parent->type == TINTA_ELEMENT_CODE ||
+        parent->type == TINTA_ELEMENT_CODE_BLOCK ||
+        parent->type == TINTA_ELEMENT_MERMAID_DIAGRAM ||
+        parent->type == TINTA_ELEMENT_MATH_INLINE ||
+        parent->type == TINTA_ELEMENT_MATH_DISPLAY)
+        return;
+    for (i = 0; i < parent->child_count; i++) {
+        TintaElement *child = parent->children[i];
+        char *text;
+        size_t pos;
+        if (child->type != TINTA_ELEMENT_TEXT) {
+            split_emoji_shortcodes(child);
+            continue;
+        }
+        text = child->text;
+        if (!text) continue;
+        pos = 0;
+        while (text[pos]) {
+            size_t end;
+            const char *emoji;
+            if (text[pos] != ':') { pos++; continue; }
+            end = pos + 1;
+            while (text[end] && is_emoji_name_char(text[end]) &&
+                   end - pos <= 40) end++;
+            if (!text[end] || text[end] != ':' || end == pos + 1) {
+                pos = end ? end : pos + 1;
+                continue;
+            }
+            emoji = emoji_for(text + pos + 1, end - pos - 1);
+            if (emoji) {
+                size_t prefix = pos;
+                size_t suffix = end + 1;
+                size_t emoji_len = strlen(emoji);
+                size_t rest_len = strlen(text + suffix);
+                char *replaced = (char *)malloc(prefix + emoji_len + rest_len + 1);
+                if (!replaced) return;
+                memcpy(replaced, text, prefix);
+                memcpy(replaced + prefix, emoji, emoji_len);
+                memcpy(replaced + prefix + emoji_len, text + suffix, rest_len + 1);
+                free(child->text);
+                child->text = replaced;
+                text = replaced;
+                pos = prefix + emoji_len;
+            } else {
+                pos = end;
+            }
+        }
+    }
+}
+
+static bool yaml_delimiter_line(const char *text, size_t start, size_t end,
+                                char mark) {
+    size_t len = end - start;
+    if (len && text[start + len - 1] == '\r') len--;
+    return len == 3 && text[start] == mark && text[start + 1] == mark &&
+           text[start + 2] == mark;
+}
+
+static bool blank_frontmatter(const char *content, size_t length,
+                              char **cleaned, size_t *region_end) {
+    size_t start = 0;
+    size_t first_eol;
+    size_t pos;
+    if (length >= 3 && (unsigned char)content[0] == 0xEF &&
+        (unsigned char)content[1] == 0xBB &&
+        (unsigned char)content[2] == 0xBF) start = 3;
+    first_eol = start;
+    while (first_eol < length && content[first_eol] != '\n') first_eol++;
+    if (first_eol >= length ||
+        !yaml_delimiter_line(content, start, first_eol, '-'))
+        return false;
+    pos = first_eol + 1;
+    while (pos <= length) {
+        size_t eol = pos;
+        while (eol < length && content[eol] != '\n') eol++;
+        if (yaml_delimiter_line(content, pos, eol, '-') ||
+            yaml_delimiter_line(content, pos, eol, '.')) {
+            char *copy = (char *)malloc(length + 1);
+            size_t i;
+            if (!copy) return false;
+            memcpy(copy, content, length);
+            copy[length] = 0;
+            for (i = start; i < eol; i++)
+                if (copy[i] != '\n' && copy[i] != '\r') copy[i] = ' ';
+            *cleaned = copy;
+            *region_end = eol;
+            return true;
+        }
+        if (eol >= length) break;
+        pos = eol + 1;
+    }
+    return false;
+}
+
+static char *yaml_trim_dup(const char *text, size_t length) {
+    while (length && (text[0] == ' ' || text[0] == '\t' || text[0] == '\r')) {
+        text++;
+        length--;
+    }
+    while (length && (text[length - 1] == ' ' || text[length - 1] == '\t' ||
+                      text[length - 1] == '\r'))
+        length--;
+    if (length >= 2 && ((text[0] == '"' && text[length - 1] == '"') ||
+                        (text[0] == '\'' && text[length - 1] == '\''))) {
+        text++;
+        length -= 2;
+    }
+    return tinta_str8_dup(text, length);
+}
+
+static bool insert_frontmatter(TintaElement *root, const char *content,
+                               size_t region_end) {
+    TintaElement *props;
+    char *title = NULL;
+    size_t pos = 0;
+    bool in_tags = false;
+    if (!root) return false;
+    props = tinta_element_create(TINTA_ELEMENT_FRONTMATTER);
+    if (!props) return false;
+    while (pos < region_end) {
+        size_t eol = pos;
+        const char *line;
+        size_t line_len;
+        size_t colon;
+        while (eol < region_end && content[eol] != '\n') eol++;
+        line = content + pos;
+        line_len = eol - pos;
+        pos = eol < region_end ? eol + 1 : region_end;
+        while (line_len && (line[0] == ' ' || line[0] == '\t')) {
+            line++;
+            line_len--;
+        }
+        while (line_len && (line[line_len - 1] == ' ' ||
+                            line[line_len - 1] == '\t' ||
+                            line[line_len - 1] == '\r'))
+            line_len--;
+        if (in_tags) {
+            if (line_len >= 2 && line[0] == '-' && line[1] == ' ') {
+                TintaElement *tag = tinta_element_create(TINTA_ELEMENT_TEXT);
+                char *item = yaml_trim_dup(line + 2, line_len - 2);
+                if (!tag || !item || !replace_string(&tag->text, item,
+                                                     strlen(item)) ||
+                    !tinta_element_add_child(props, tag)) {
+                    free(item);
+                    tinta_element_destroy(tag);
+                    tinta_element_destroy(props);
+                    free(title);
+                    return false;
+                }
+                free(item);
+                continue;
+            }
+            in_tags = false;
+        }
+        for (colon = 0; colon < line_len; colon++)
+            if (line[colon] == ':') break;
+        if (colon >= line_len) continue;
+        if (colon == 5 && memcmp(line, "title", 5) == 0) {
+            free(title);
+            title = yaml_trim_dup(line + colon + 1, line_len - colon - 1);
+        } else if (colon == 4 && memcmp(line, "tags", 4) == 0) {
+            const char *value = line + colon + 1;
+            size_t value_len = line_len - colon - 1;
+            while (value_len && (*value == ' ' || *value == '\t')) {
+                value++;
+                value_len--;
+            }
+            if (!value_len) in_tags = true;
+            else {
+                if (value_len >= 2 && value[0] == '[' &&
+                    value[value_len - 1] == ']') {
+                    value++;
+                    value_len -= 2;
+                }
+                {
+                    size_t item_pos = 0;
+                    while (item_pos <= value_len) {
+                        size_t comma = item_pos;
+                        TintaElement *tag;
+                        char *item;
+                        while (comma < value_len && value[comma] != ',') comma++;
+                        item = yaml_trim_dup(value + item_pos, comma - item_pos);
+                        tag = tinta_element_create(TINTA_ELEMENT_TEXT);
+                        if (!item || !tag || !replace_string(&tag->text, item,
+                                                             strlen(item)) ||
+                            !tinta_element_add_child(props, tag)) {
+                            free(item);
+                            tinta_element_destroy(tag);
+                            tinta_element_destroy(props);
+                            free(title);
+                            return false;
+                        }
+                        free(item);
+                        if (comma >= value_len) break;
+                        item_pos = comma + 1;
+                    }
+                }
+            }
+        }
+    }
+    if (title && !replace_string(&props->text, title, strlen(title))) {
+        free(title);
+        tinta_element_destroy(props);
+        return false;
+    }
+    free(title);
+    if ((!props->text || !props->text[0]) && !props->child_count) {
+        tinta_element_destroy(props);
+        return true;
+    }
+    {
+        TintaElement **children;
+        size_t count = root->child_count + 1;
+        children = (TintaElement **)realloc(root->children,
+                                            count * sizeof(*children));
+        if (!children) {
+            tinta_element_destroy(props);
+            return false;
+        }
+        root->children = children;
+        memmove(root->children + 1, root->children,
+                root->child_count * sizeof(*root->children));
+        root->children[0] = props;
+        props->parent = root;
+        root->child_count = count;
+        if (root->child_capacity < count) root->child_capacity = count;
+    }
+    return true;
+}
+
+static int html_is_font_wrapper(const char *text, size_t size) {
+    size_t i = 0;
+    int closing = 0;
+    while (i < size && (text[i] == ' ' || text[i] == '\t' ||
+                        text[i] == '\r' || text[i] == '\n')) i++;
+    if (i >= size || text[i] != '<') return 0;
+    i++;
+    if (i < size && text[i] == '/') { closing = 1; i++; }
+    if (i + 4 > size) return 0;
+    if ((text[i] != 'f' && text[i] != 'F') ||
+        (text[i + 1] != 'o' && text[i + 1] != 'O') ||
+        (text[i + 2] != 'n' && text[i + 2] != 'N') ||
+        (text[i + 3] != 't' && text[i + 3] != 'T'))
+        return 0;
+    return closing || 1;
 }
 
 static void detect_alerts(TintaElement *parent) {
@@ -484,9 +774,22 @@ TintaParseResult tinta_markdown_parse(const char *markdown, size_t length,
     parser.enter_span = enter_span;
     parser.leave_span = leave_span;
     parser.text = text_callback;
-    start = markdown_time_us();
-    status = md_parse(context.input_start, (MD_SIZE)length,
-                      &parser, &context);
+    {
+        char *cleaned = NULL;
+        size_t region_end = 0;
+        if (blank_frontmatter(markdown ? markdown : "", length, &cleaned,
+                              &region_end)) {
+            context.input_start = cleaned;
+            context.input_length = length;
+        }
+        start = markdown_time_us();
+        status = md_parse(context.input_start, (MD_SIZE)length,
+                          &parser, &context);
+        if (!status && !context.failed && cleaned)
+            insert_frontmatter(context.root, markdown ? markdown : "",
+                               region_end);
+        free(cleaned);
+    }
     {
         uint64_t elapsed = markdown_time_us() - start;
         result.parse_time_us = elapsed > (uint64_t)SIZE_MAX ?
@@ -494,6 +797,7 @@ TintaParseResult tinta_markdown_parse(const char *markdown, size_t length,
     }
     if (status || context.failed || !context_flush_text(&context)) goto failed;
     detect_alerts(context.root);
+    split_emoji_shortcodes(context.root);
     result.root = context.root;
     result.success = true;
     tinta_vec_destroy(&context.stack);
@@ -546,6 +850,6 @@ const char *tinta_element_type_name(TintaElementType type) {
         "BlockQuote", "List", "ListItem", "HorizontalRule", "Table", "TableRow", "TableCell",
         "HtmlBlock", "Text", "Code", "MathInline", "MathDisplay", "Emphasis", "Strong", "Link", "Image", "SoftBreak",
         "HardBreak", "Ruby", "RubyText", "Highlight", "Superscript", "Subscript", "Strikethrough",
-        "Details", "Summary", "DetailsEnd"};
+        "Details", "Summary", "DetailsEnd", "Frontmatter"};
     return (unsigned)type < sizeof(names) / sizeof(names[0]) ? names[type] : "Unknown";
 }

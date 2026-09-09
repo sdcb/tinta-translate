@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define TINTA_CORE_VERSION_MAJOR 1
-#define TINTA_CORE_VERSION_MINOR 3
+#define TINTA_CORE_VERSION_MINOR 4
 #define TINTA_CORE_VERSION_PATCH 0
 
 /* Register this class with TintaCoreInitialize before calling CreateWindowExW. */
@@ -80,7 +80,8 @@ enum {
     TINTA_OPTION_LOCAL_IMAGES = 0x0010,
     TINTA_OPTION_REMOTE_IMAGES = 0x0020,
     TINTA_OPTION_OPEN_UNHANDLED_LINKS = 0x0040,
-    TINTA_OPTION_DOCUMENT_COPY_BUTTON = 0x0080
+    TINTA_OPTION_DOCUMENT_COPY_BUTTON = 0x0080,
+    TINTA_OPTION_HEADING_RULES = 0x0100
 };
 
 typedef struct TintaOptions {
@@ -162,6 +163,9 @@ typedef struct TintaThemeSpec {
     uint32_t syntax_function;
     uint32_t syntax_type;
     uint32_t syntax_control;
+    /* Optional 1.4 fields. Older hosts may omit them by using a smaller cb_size. */
+    const wchar_t *heading_font_family; /* NULL or empty inherits font_family. */
+    uint32_t inline_code;               /* 0 inherits `code`. */
 } TintaThemeSpec;
 
 enum {

@@ -72,6 +72,7 @@ static SRWLOCK g_graphics_lock = SRWLOCK_INIT;
 static ID2D1Factory *g_d2d_factory;
 static IDWriteFactory *g_dwrite_factory;
 static IDWriteFontFallback *g_font_fallback;
+static IDWriteTextAnalyzer *g_text_analyzer;
 
 #if TINTA_ENABLE_SVG
 static void constrain_svg_size(uint64_t maximum_area, TintaSvgInfo *info) {
@@ -405,8 +406,13 @@ static void create_font_fallback(IDWriteFactory *dwrite_factory,
     IDWriteFontFallback *system_fallback = NULL;
     const WCHAR *jp_families[] = {L"Yu Gothic UI", L"Meiryo", L"Microsoft YaHei UI"};
     const WCHAR *kr_families[] = {L"Malgun Gothic", L"Microsoft YaHei UI", L"Yu Gothic UI"};
-    const WCHAR *cjk_families[] = {L"Microsoft YaHei UI", L"Yu Gothic UI", L"Meiryo", L"Malgun Gothic"};
+    const WCHAR *cjk_zh[] = {L"Microsoft YaHei UI", L"Yu Gothic UI", L"Meiryo", L"Malgun Gothic"};
+    const WCHAR *cjk_ja[] = {L"Yu Gothic UI", L"Meiryo", L"Microsoft YaHei UI", L"Malgun Gothic"};
+    const WCHAR *cjk_ko[] = {L"Malgun Gothic", L"Microsoft YaHei UI", L"Yu Gothic UI", L"Meiryo"};
     const WCHAR *emoji_families[] = {L"Segoe UI Emoji", L"Segoe UI Symbol"};
+    WORD ui_lang = PRIMARYLANGID(GetUserDefaultUILanguage());
+    const WCHAR **cjk_families = ui_lang == LANG_JAPANESE ? cjk_ja :
+                                 ui_lang == LANG_KOREAN ? cjk_ko : cjk_zh;
     TintaDWriteUnicodeRange jp_ranges[] = {
         {0x3040, 0x309f}, {0x30a0, 0x30ff}, {0x3190, 0x319f},
         {0x31f0, 0x31ff}, {0x32d0, 0x32ff}, {0x3300, 0x3357},
@@ -457,9 +463,16 @@ bool tinta_shared_graphics_initialize(void) {
             hr = DWriteCreateFactory(TINTA_DWRITE_FACTORY_TYPE_SHARED,
                 &TINTA_IID_IDWRITE_FACTORY,
                 (IUnknown **)&g_dwrite_factory);
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
             create_font_fallback(g_dwrite_factory, &g_font_fallback);
+            g_dwrite_factory->lpVtbl->CreateTextAnalyzer(
+                g_dwrite_factory, &g_text_analyzer);
+        }
         if (FAILED(hr)) {
+            if (g_text_analyzer) {
+                g_text_analyzer->lpVtbl->Release(g_text_analyzer);
+                g_text_analyzer = NULL;
+            }
             if (g_font_fallback) {
                 g_font_fallback->lpVtbl->Release(g_font_fallback);
                 g_font_fallback = NULL;
@@ -483,6 +496,10 @@ void tinta_shared_graphics_uninitialize(void) {
     tinta_image_cache_uninitialize();
 #endif
     AcquireSRWLockExclusive(&g_graphics_lock);
+    if (g_text_analyzer) {
+        g_text_analyzer->lpVtbl->Release(g_text_analyzer);
+        g_text_analyzer = NULL;
+    }
     if (g_font_fallback) {
         g_font_fallback->lpVtbl->Release(g_font_fallback);
         g_font_fallback = NULL;
@@ -629,12 +646,18 @@ bool tinta_app_update_formats(TintaApp *app) {
         !small_code_bold || !small_code_italic || !small_code_bold_italic || !code ||
         !code_bold || !code_italic || !code_bold_italic || !ui || !chrome)
         goto failed;
-    for (i = 0; i < 6; i++)
-        if (!(headings[i] = create_format(app, app->theme->font_family,
-                                          heading_sizes[i],
-                                          TINTA_DWRITE_FONT_WEIGHT_BOLD,
-                                          TINTA_DWRITE_FONT_STYLE_NORMAL)))
-            goto failed;
+    {
+        const wchar_t *heading_family =
+            app->theme->heading_font_family &&
+            app->theme->heading_font_family[0] ?
+                app->theme->heading_font_family : app->theme->font_family;
+        for (i = 0; i < 6; i++)
+            if (!(headings[i] = create_format(app, heading_family,
+                                              heading_sizes[i],
+                                              TINTA_DWRITE_FONT_WEIGHT_BOLD,
+                                              TINTA_DWRITE_FONT_STYLE_NORMAL)))
+                goto failed;
+    }
     release_text_format(&app->body_format);
     release_text_format(&app->bold_format);
     release_text_format(&app->italic_format);
@@ -820,6 +843,7 @@ bool tinta_app_init(TintaApp *app, HINSTANCE instance, const TintaSettings *sett
     tinta_vec_init(&app->horizontal_regions, sizeof(TintaHorizontalRegion));
     tinta_vec_init(&app->horizontal_scroll_states,
                    sizeof(TintaHorizontalScrollState));
+    tinta_vec_init(&app->fit_states, sizeof(TintaFitState));
     tinta_vec_init(&app->block_collapse_states,
                    sizeof(TintaBlockCollapseState));
     tinta_vec_init(&app->headings, sizeof(TintaHeading));
@@ -851,6 +875,10 @@ bool tinta_app_init(TintaApp *app, HINSTANCE instance, const TintaSettings *sett
         tinta_app_destroy(app);
         return false;
     }
+    app->heading_rules_enabled = true;
+    if (app->dwrite_factory)
+        app->dwrite_factory->lpVtbl->CreateTextAnalyzer(
+            app->dwrite_factory, &app->text_analyzer);
 #if TINTA_ENABLE_RASTER_IMAGES
     hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                           &IID_IWICImagingFactory, (void **)&app->wic_factory);
@@ -903,6 +931,7 @@ void tinta_app_destroy(TintaApp *app) {
     tinta_vec_destroy(&app->details_blocks);
     tinta_vec_destroy(&app->horizontal_regions);
     tinta_vec_destroy(&app->horizontal_scroll_states);
+    tinta_vec_destroy(&app->fit_states);
     tinta_vec_destroy(&app->block_collapse_states);
     tinta_vec_destroy(&app->headings);
     tinta_vec_destroy(&app->scroll_anchors);
@@ -934,6 +963,7 @@ void tinta_app_destroy(TintaApp *app) {
 #if TINTA_ENABLE_RASTER_IMAGES
     release_unknown((IUnknown **)&app->wic_factory);
 #endif
+    if (app->text_analyzer) app->text_analyzer->lpVtbl->Release(app->text_analyzer);
     if (app->font_fallback) app->font_fallback->lpVtbl->Release(app->font_fallback);
     if (app->dwrite_factory) app->dwrite_factory->lpVtbl->Release(app->dwrite_factory);
     if (app->d2d_factory) app->d2d_factory->lpVtbl->Release(app->d2d_factory);
