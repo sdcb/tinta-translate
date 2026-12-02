@@ -63,6 +63,7 @@ struct App {
     HWND output;
     HWND status;
     HFONT font;
+    bool owns_font;
     HFONT input_font;
     int dpi;
     int left_width;
@@ -124,13 +125,13 @@ static void update_status_parts(App *app) {
     RECT rect;
     int status_width;
     int pad;
-    int grip;
-    int min_w[5];
-    int desired[5];
+    int min_status;
+    int min_model;
+    int model_w;
+    int fixed[5];
     int actual[5];
     int parts[5];
-    int sum_right = 0;
-    int min_right = 0;
+    int sum_right;
     int avail;
     int i;
     if (!app || !app->status) return;
@@ -138,38 +139,26 @@ static void update_status_parts(App *app) {
     status_width = rect.right - rect.left;
     if (status_width <= 0) return;
     pad = scale_value(app, 18);
-    grip = scale_value(app, 18);
-    min_w[0] = scale_value(app, 120);
-    min_w[1] = scale_value(app, 90);
-    min_w[2] = scale_value(app, 90);
-    min_w[3] = scale_value(app, 80);
-    min_w[4] = scale_value(app, 70);
-    desired[0] = min_w[0];
-    for (i = 1; i < 5; ++i) {
-        int needed = 0;
-        if (app->status_parts[i][0]) {
-            needed = measure_status_text(app, app->status_parts[i]) + pad +
-                     (i == 4 ? grip : 0);
-        }
-        desired[i] = needed > min_w[i] ? needed : min_w[i];
-        sum_right += desired[i];
-        min_right += min_w[i];
+    min_status = scale_value(app, 120);
+    min_model = scale_value(app, 100);
+    model_w = min_model;
+    if (app->status_parts[1][0]) {
+        int needed = measure_status_text(app, app->status_parts[1]) + pad;
+        if (needed > model_w) model_w = needed;
     }
-    avail = status_width - min_w[0];
+    fixed[0] = min_status;
+    fixed[1] = model_w;
+    fixed[2] = scale_value(app, 295);
+    fixed[3] = scale_value(app, 175);
+    fixed[4] = scale_value(app, 150);
+    sum_right = fixed[1] + fixed[2] + fixed[3] + fixed[4];
+    avail = status_width - min_status;
     if (avail < 0) avail = 0;
     if (sum_right <= avail) {
-        for (i = 1; i < 5; ++i) actual[i] = desired[i];
-    } else if (avail >= min_right) {
-        int extra_avail = avail - min_right;
-        int extra_need = sum_right - min_right;
-        for (i = 1; i < 5; ++i) {
-            int want = desired[i] - min_w[i];
-            actual[i] = min_w[i] +
-                        (extra_need > 0 ? MulDiv(want, extra_avail, extra_need) : 0);
-        }
+        for (i = 1; i < 5; ++i) actual[i] = fixed[i];
     } else {
         for (i = 1; i < 5; ++i) {
-            actual[i] = min_right > 0 ? MulDiv(min_w[i], avail, min_right) : 0;
+            actual[i] = sum_right > 0 ? MulDiv(fixed[i], avail, sum_right) : 0;
         }
     }
     actual[0] = status_width - actual[1] - actual[2] - actual[3] - actual[4];
@@ -531,6 +520,17 @@ static void begin_search(App *app) {
     app->search_thread = (HANDLE)thread;
 }
 
+static int native_combo_height(const App *app, HWND combo) {
+    RECT rect;
+    int height = 0;
+    if (combo && GetWindowRect(combo, &rect)) {
+        height = rect.bottom - rect.top;
+    }
+    if (height <= 4)
+        height = scale_value(app, 23);
+    return height;
+}
+
 static void layout_controls(App *app) {
     RECT client;
     int width;
@@ -538,15 +538,18 @@ static void layout_controls(App *app) {
     int margin = scale_value(app, 8);
     int gap = scale_value(app, 6);
     int status_height;
-    int row_height = scale_value(app, 26);
+    int toolbar_height = native_combo_height(app, app->model_combo);
+    int button_height = toolbar_height;
     int button_width = scale_value(app, 82);
     int splitter_gap = scale_value(app, SPLITTER_GAP);
     int left;
     int left_content_right;
+    int left_inner_width;
     int right_x;
     int right_width;
     int work_height;
-    int input_top;
+    int content_top;
+    int buttons_top;
     int output_top;
     GetClientRect(app->window, &client);
     width = client.right;
@@ -565,85 +568,72 @@ static void layout_controls(App *app) {
     if (left < scale_value(app, 320)) left = scale_value(app, 320);
     app->left_width = left;
     left_content_right = left - splitter_gap;
+    left_inner_width = left_content_right - margin;
     right_x = left + splitter_gap;
     right_width = width - right_x;
+    content_top = margin + toolbar_height + gap;
+    buttons_top = work_height - margin - button_height;
 
     {
         int combo_width = scale_value(app, 78);
         int check_width = scale_value(app, 16);
-        int date_width = scale_value(app, 88);
+        int date_width = scale_value(app, 92);
         int filter_gap = scale_value(app, 4);
-        int filter_height = (int)SendMessageW(app->direction_combo,
-            CB_GETITEMHEIGHT, (WPARAM)-1, 0) + GetSystemMetrics(SM_CYEDGE) * 2;
         int search_width;
         int search_min = scale_value(app, 80);
+        int list_height = buttons_top - gap - content_top;
         int x = margin;
-        if (filter_height < scale_value(app, 18))
-            filter_height = scale_value(app, 18);
-        if (filter_height > scale_value(app, 22))
-            filter_height = scale_value(app, 22);
-        search_width = left_content_right - margin - combo_width - check_width -
+        if (list_height < 0) list_height = 0;
+        search_width = left_inner_width - combo_width - check_width -
                        date_width - filter_gap * 3;
         if (search_width < search_min) search_width = search_min;
-        MoveWindow(app->search, x, margin, search_width, filter_height, TRUE);
+        MoveWindow(app->search, x, margin, search_width, toolbar_height, TRUE);
         x += search_width + filter_gap;
-        MoveWindow(app->direction_combo, x, margin, combo_width, filter_height,
-                   TRUE);
+        MoveWindow(app->direction_combo, x, margin, combo_width,
+                   scale_value(app, 220), TRUE);
         x += combo_width + filter_gap;
-        MoveWindow(app->date_enable, x, margin, check_width, filter_height,
-                   TRUE);
+        MoveWindow(app->date_enable, x, margin, check_width,
+                   toolbar_height, TRUE);
         x += check_width + filter_gap;
-        MoveWindow(app->date_picker, x, margin, date_width, filter_height,
-                   TRUE);
-        MoveWindow(app->history_list, margin, margin + filter_height + gap,
-                   left_content_right - margin,
-                   work_height - margin * 3 - filter_height - row_height - gap,
-                   TRUE);
+        MoveWindow(app->date_picker, x, margin, date_width,
+                   toolbar_height, TRUE);
+        MoveWindow(app->history_list, margin, content_top,
+                   left_inner_width, list_height, TRUE);
     }
-    MoveWindow(app->delete_button, margin,
-               work_height - margin - row_height,
-               (left_content_right - margin * 2 - gap) / 2,
-               row_height, TRUE);
-    MoveWindow(app->clear_button,
-               margin + gap +
-               (left_content_right - margin * 2 - gap) / 2,
-               work_height - margin - row_height,
-               (left_content_right - margin * 2 - gap) / 2,
-               row_height, TRUE);
+    {
+        int delete_w = (left_inner_width - gap) / 2;
+        int clear_w = left_inner_width - gap - delete_w;
+        MoveWindow(app->delete_button, margin, buttons_top,
+                   delete_w, button_height, TRUE);
+        MoveWindow(app->clear_button, margin + delete_w + gap, buttons_top,
+                   clear_w, button_height, TRUE);
+    }
 
     {
-        int send_x = width - margin * 2 - button_width * 2;
+        int settings_x = width - margin - button_width;
+        int send_x = settings_x - gap - button_width;
         int combo_width = send_x - gap - right_x;
         int combo_max = scale_value(app, 360);
-        int combo_height = (int)SendMessageW(app->model_combo,
-            CB_GETITEMHEIGHT, (WPARAM)-1, 0) + GetSystemMetrics(SM_CYEDGE) * 2;
-        int combo_y;
         if (combo_width > combo_max) combo_width = combo_max;
         if (combo_width < scale_value(app, 100))
             combo_width = scale_value(app, 100);
-        if (combo_height < scale_value(app, 18))
-            combo_height = scale_value(app, 18);
-        combo_y = margin + (row_height - combo_height) / 2;
-        MoveWindow(app->model_combo, right_x, combo_y,
-                   combo_width, combo_height, TRUE);
-        MoveWindow(app->settings_button,
-                   width - margin - button_width, margin,
-                   button_width, row_height, TRUE);
-        MoveWindow(app->translate_button,
-                   send_x, margin,
-                   button_width, row_height, TRUE);
+        MoveWindow(app->model_combo, right_x, margin,
+                   combo_width, scale_value(app, 240), TRUE);
+        MoveWindow(app->translate_button, send_x, margin,
+                   button_width, toolbar_height, TRUE);
+        MoveWindow(app->settings_button, settings_x, margin,
+                   button_width, toolbar_height, TRUE);
     }
 
-    input_top = margin + row_height + gap;
     if (app->input_height < scale_value(app, 100))
         app->input_height = scale_value(app, 100);
-    if (app->input_height > work_height - input_top - scale_value(app, 120))
-        app->input_height = work_height - input_top - scale_value(app, 120);
+    if (app->input_height > work_height - content_top - scale_value(app, 120))
+        app->input_height = work_height - content_top - scale_value(app, 120);
     if (app->input_height < scale_value(app, 60))
         app->input_height = scale_value(app, 60);
-    MoveWindow(app->input, right_x, input_top,
+    MoveWindow(app->input, right_x, content_top,
                right_width - margin, app->input_height, TRUE);
-    output_top = input_top + app->input_height + splitter_gap;
+    output_top = content_top + app->input_height + splitter_gap;
     MoveWindow(app->output, right_x, output_top,
                right_width - margin,
                work_height - output_top - margin, TRUE);
@@ -893,7 +883,16 @@ static bool create_controls(App *app) {
         !app->clear_button || !app->model_combo || !app->input ||
         !app->translate_button || !app->settings_button || !app->output ||
         !app->status) return false;
-    app->font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    app->font = CreateFontW(
+        -MulDiv(9, app->dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (app->font) {
+        app->owns_font = true;
+    } else {
+        app->font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        app->owns_font = false;
+    }
     {
         LOGFONTW input_logfont;
         if (GetObjectW(app->font, sizeof(input_logfont), &input_logfont) ==
@@ -1394,6 +1393,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     free(app.current_model);
     free_model_options(&app);
     if (app.input_font) DeleteObject(app.input_font);
+    if (app.owns_font && app.font) DeleteObject(app.font);
     history_free(&app.history);
     config_free(&app.config);
     TintaCoreUninitialize();
