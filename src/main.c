@@ -75,6 +75,7 @@ struct App {
     LlmClient llm;
     wchar_t *current_source;
     wchar_t *current_model;
+    wchar_t status_parts[5][192];
     TranslationMode current_mode;
     bool reasoning_started;
     bool content_started;
@@ -101,45 +102,144 @@ static const wchar_t *active_model_label(const App *app) {
     return L"";
 }
 
+static int measure_status_text(const App *app, const wchar_t *text) {
+    HDC dc;
+    HGDIOBJ old_font;
+    SIZE size;
+    size_t len;
+    if (!app || !app->status || !text || !text[0]) return 0;
+    len = wcslen(text);
+    dc = GetDC(app->status);
+    if (!dc) return 0;
+    old_font = app->font ? SelectObject(dc, app->font) : NULL;
+    size.cx = 0;
+    size.cy = 0;
+    GetTextExtentPoint32W(dc, text, (int)len, &size);
+    if (old_font) SelectObject(dc, old_font);
+    ReleaseDC(app->status, dc);
+    return (int)size.cx;
+}
+
+static void update_status_parts(App *app) {
+    RECT rect;
+    int status_width;
+    int pad;
+    int grip;
+    int min_w[5];
+    int desired[5];
+    int actual[5];
+    int parts[5];
+    int sum_right = 0;
+    int min_right = 0;
+    int avail;
+    int i;
+    if (!app || !app->status) return;
+    GetClientRect(app->status, &rect);
+    status_width = rect.right - rect.left;
+    if (status_width <= 0) return;
+    pad = scale_value(app, 18);
+    grip = scale_value(app, 18);
+    min_w[0] = scale_value(app, 120);
+    min_w[1] = scale_value(app, 90);
+    min_w[2] = scale_value(app, 90);
+    min_w[3] = scale_value(app, 80);
+    min_w[4] = scale_value(app, 70);
+    desired[0] = min_w[0];
+    for (i = 1; i < 5; ++i) {
+        int needed = 0;
+        if (app->status_parts[i][0]) {
+            needed = measure_status_text(app, app->status_parts[i]) + pad +
+                     (i == 4 ? grip : 0);
+        }
+        desired[i] = needed > min_w[i] ? needed : min_w[i];
+        sum_right += desired[i];
+        min_right += min_w[i];
+    }
+    avail = status_width - min_w[0];
+    if (avail < 0) avail = 0;
+    if (sum_right <= avail) {
+        for (i = 1; i < 5; ++i) actual[i] = desired[i];
+    } else if (avail >= min_right) {
+        int extra_avail = avail - min_right;
+        int extra_need = sum_right - min_right;
+        for (i = 1; i < 5; ++i) {
+            int want = desired[i] - min_w[i];
+            actual[i] = min_w[i] +
+                        (extra_need > 0 ? MulDiv(want, extra_avail, extra_need) : 0);
+        }
+    } else {
+        for (i = 1; i < 5; ++i) {
+            actual[i] = min_right > 0 ? MulDiv(min_w[i], avail, min_right) : 0;
+        }
+    }
+    actual[0] = status_width - actual[1] - actual[2] - actual[3] - actual[4];
+    if (actual[0] < 0) actual[0] = 0;
+    parts[0] = actual[0];
+    parts[1] = parts[0] + actual[1];
+    parts[2] = parts[1] + actual[2];
+    parts[3] = parts[2] + actual[3];
+    parts[4] = -1;
+    SendMessageW(app->status, SB_SETPARTS, 5, (LPARAM)parts);
+}
+
+static void set_status_part_text(App *app, int index, const wchar_t *text) {
+    if (!app || !app->status || index < 0 || index >= 5) return;
+    wcsncpy_s(app->status_parts[index], _countof(app->status_parts[index]),
+              text ? text : L"", _TRUNCATE);
+    SendMessageW(app->status, SB_SETTEXTW, (WPARAM)index,
+                 (LPARAM)app->status_parts[index]);
+}
+
 static void set_status_model(App *app, const wchar_t *model) {
-    SendMessageW(app->status, SB_SETTEXTW, 1,
-                 (LPARAM)(model ? model : L""));
+    set_status_part_text(app, 1, model ? model : L"");
+    update_status_parts(app);
 }
 
 static void set_status(App *app, const wchar_t *text) {
     const wchar_t *model = app->current_model
         ? app->current_model : active_model_label(app);
-    SendMessageW(app->status, SB_SETTEXTW, 0, (LPARAM)(text ? text : L""));
-    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)model);
-    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)L"");
-    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)L"");
-    SendMessageW(app->status, SB_SETTEXTW, 4, (LPARAM)L"");
+    set_status_part_text(app, 0, text ? text : L"");
+    set_status_part_text(app, 1, model);
+    set_status_part_text(app, 2, L"");
+    set_status_part_text(app, 3, L"");
+    set_status_part_text(app, 4, L"");
+    update_status_parts(app);
 }
 
 static void set_status_stats(App *app, const wchar_t *label,
                              const wchar_t *model,
                              const TranslationStats *stats) {
-    wchar_t tokens[128] = L"";
+    wchar_t tokens[160] = L"";
     wchar_t latency[160] = L"";
     wchar_t speed[128] = L"";
     uint64_t total;
     double generation_ms = 0.0;
     double tokens_per_second = 0.0;
-    set_status(app, label);
-    if (model) set_status_model(app, model);
-    if (!stats) return;
+    set_status_part_text(app, 0, label ? label : L"");
+    set_status_part_text(app, 1,
+                         model ? model
+                               : (app->current_model
+                                      ? app->current_model
+                                      : active_model_label(app)));
+    if (!stats) {
+        set_status_part_text(app, 2, L"");
+        set_status_part_text(app, 3, L"");
+        set_status_part_text(app, 4, L"");
+        update_status_parts(app);
+        return;
+    }
     total = stats->prompt_tokens + stats->completion_tokens;
     if (stats->has_usage) {
         if (stats->has_reasoning_tokens) {
             _snwprintf_s(tokens, _countof(tokens), _TRUNCATE,
-                L"P:%llu C:%llu R:%llu T:%llu",
+                L"Input %llu  Output %llu  Reason %llu  Total %llu",
                 (unsigned long long)stats->prompt_tokens,
                 (unsigned long long)stats->completion_tokens,
                 (unsigned long long)stats->reasoning_tokens,
                 (unsigned long long)total);
         } else {
             _snwprintf_s(tokens, _countof(tokens), _TRUNCATE,
-                L"P:%llu C:%llu T:%llu",
+                L"Input %llu  Output %llu  Total %llu",
                 (unsigned long long)stats->prompt_tokens,
                 (unsigned long long)stats->completion_tokens,
                 (unsigned long long)total);
@@ -173,9 +273,10 @@ static void set_status_stats(App *app, const wchar_t *label,
                 L"%.2fs", stats->finished_ms / 1000.0);
         }
     }
-    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)tokens);
-    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)latency);
-    SendMessageW(app->status, SB_SETTEXTW, 4, (LPARAM)speed);
+    set_status_part_text(app, 2, tokens);
+    set_status_part_text(app, 3, latency);
+    set_status_part_text(app, 4, speed);
+    update_status_parts(app);
 }
 
 static void set_live_phase_status(App *app, const wchar_t *phase) {
@@ -183,7 +284,11 @@ static void set_live_phase_status(App *app, const wchar_t *phase) {
     wchar_t latency[160];
     _snwprintf_s(phase_with_mode, _countof(phase_with_mode), _TRUNCATE,
         L"%s · %s", phase, translation_mode_label(app->current_mode));
-    set_status(app, phase_with_mode);
+    set_status_part_text(app, 0, phase_with_mode);
+    set_status_part_text(app, 1,
+                         app->current_model ? app->current_model
+                                            : active_model_label(app));
+    set_status_part_text(app, 2, L"");
     if (app->live_content_ms > 0.0) {
         _snwprintf_s(latency, _countof(latency), _TRUNCATE,
             L"TTFT %.2fs  Content %.2fs",
@@ -192,7 +297,9 @@ static void set_live_phase_status(App *app, const wchar_t *phase) {
         _snwprintf_s(latency, _countof(latency), _TRUNCATE,
             L"TTFT %.2fs", app->live_ttft_ms / 1000.0);
     }
-    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)latency);
+    set_status_part_text(app, 3, latency);
+    set_status_part_text(app, 4, L"");
+    update_status_parts(app);
 }
 
 static void free_model_options(App *app) {
@@ -447,24 +554,9 @@ static void layout_controls(App *app) {
     SendMessageW(app->status, WM_SIZE, 0, 0);
     {
         RECT status_rect;
-        int parts[5];
-        int model_width = scale_value(app, 170);
-        int tokens_width = scale_value(app, 195);
-        int latency_width = scale_value(app, 220);
-        int speed_width = scale_value(app, 130);
-        int status_width;
         GetWindowRect(app->status, &status_rect);
         status_height = status_rect.bottom - status_rect.top;
-        status_width = status_rect.right - status_rect.left;
-        parts[0] = status_width - model_width - tokens_width -
-                   latency_width - speed_width;
-        if (parts[0] < scale_value(app, 130))
-            parts[0] = scale_value(app, 130);
-        parts[1] = parts[0] + model_width;
-        parts[2] = parts[1] + tokens_width;
-        parts[3] = parts[2] + latency_width;
-        parts[4] = -1;
-        SendMessageW(app->status, SB_SETPARTS, 5, (LPARAM)parts);
+        update_status_parts(app);
     }
     work_height = height - status_height;
     left = app->left_width;
