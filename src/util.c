@@ -109,6 +109,46 @@ wchar_t *tt_normalize_endpoint(const wchar_t *value) {
     return result;
 }
 
+wchar_t *tt_models_endpoint(const wchar_t *value) {
+    static const wchar_t chat_suffix[] = L"/chat/completions";
+    static const wchar_t models_suffix[] = L"/models";
+    wchar_t *result;
+    size_t length;
+    size_t chat_length = _countof(chat_suffix) - 1;
+    size_t models_length = _countof(models_suffix) - 1;
+    if (!value) return NULL;
+    result = tt_wcsdup(value);
+    if (!result) return NULL;
+    tt_trim_wide_in_place(result);
+    length = wcslen(result);
+    while (length > 0 && result[length - 1] == L'/') result[--length] = L'\0';
+    if (length == 0) {
+        free(result);
+        return NULL;
+    }
+    if (length >= models_length &&
+        _wcsicmp(result + length - models_length, models_suffix) == 0) {
+        return result;
+    }
+    if (length >= chat_length &&
+        _wcsicmp(result + length - chat_length, chat_suffix) == 0) {
+        length -= chat_length;
+        result[length] = L'\0';
+    }
+    {
+        wchar_t *grown = (wchar_t *)realloc(
+            result, (length + models_length + 1) * sizeof(wchar_t));
+        if (!grown) {
+            free(result);
+            return NULL;
+        }
+        result = grown;
+        memcpy(result + length, models_suffix,
+               (models_length + 1) * sizeof(wchar_t));
+    }
+    return result;
+}
+
 bool tt_contains_han(const wchar_t *value) {
     if (!value) return false;
     while (*value) {

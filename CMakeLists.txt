@@ -43,15 +43,15 @@ target_include_directories(cjson PUBLIC vendor/cjson)
 target_compile_definitions(cjson PRIVATE CJSON_HIDE_SYMBOLS)
 
 add_executable(tinta_translate WIN32
-    src/main.c src/config.c src/history.c src/llm.c src/translation.c
-    src/util.c src/app.rc)
+    src/main.c src/config.c src/settings_dialog.c src/history.c src/llm.c
+    src/translation.c src/util.c src/app.rc)
 set_source_files_properties(src/app.rc PROPERTIES
     OBJECT_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/AppIcon.ico")
 target_include_directories(tinta_translate PRIVATE src)
 target_compile_definitions(tinta_translate PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_link_libraries(tinta_translate PRIVATE
-    tinta_core cjson comctl32 winhttp crypt32 shell32 shlwapi)
+    tinta_core cjson comctl32 winhttp crypt32 shell32 ole32 shlwapi)
 
 if(MSVC)
     set_property(TARGET tinta_core cjson tinta_translate PROPERTY
@@ -72,10 +72,10 @@ install(FILES README.md THIRD_PARTY_NOTICES.md DESTINATION .)
 if(TINTA_TRANSLATE_BUILD_TESTS)
     enable_testing()
     add_executable(tinta_translate_tests
-        tests/tests.c src/util.c src/history.c src/translation.c)
+        tests/tests.c src/util.c src/config.c src/history.c src/translation.c)
     target_include_directories(tinta_translate_tests PRIVATE src)
     target_compile_definitions(tinta_translate_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
-    target_link_libraries(tinta_translate_tests PRIVATE cjson shell32 ole32)
+    target_link_libraries(tinta_translate_tests PRIVATE cjson crypt32 shell32 ole32)
     if(MSVC)
         set_property(TARGET tinta_translate_tests PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
@@ -92,7 +92,7 @@ if(TINTA_TRANSLATE_BUILD_TESTS)
     target_compile_definitions(tinta_translate_api_smoke PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(tinta_translate_api_smoke PRIVATE
-        cjson winhttp crypt32 comctl32)
+        cjson winhttp crypt32 comctl32 shell32 ole32)
     if(MSVC)
         set_property(TARGET tinta_translate_api_smoke PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")

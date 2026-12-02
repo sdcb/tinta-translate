@@ -2,6 +2,7 @@
 #include "history.h"
 #include "llm.h"
 #include "resource.h"
+#include "settings_dialog.h"
 #include "tinta_core.h"
 #include "util.h"
 
@@ -30,6 +31,11 @@ typedef struct SearchResult {
     size_t count;
 } SearchResult;
 
+typedef struct ModelOption {
+    wchar_t *provider_id;
+    wchar_t *model;
+} ModelOption;
+
 typedef struct App App;
 
 typedef struct SearchArgs {
@@ -50,6 +56,7 @@ struct App {
     HWND history_list;
     HWND delete_button;
     HWND clear_button;
+    HWND model_combo;
     HWND input;
     HWND translate_button;
     HWND settings_button;
@@ -62,9 +69,12 @@ struct App {
     int input_height;
     int drag_mode;
     AppConfig config;
+    ModelOption *model_options;
+    size_t model_option_count;
     HistoryStore history;
     LlmClient llm;
     wchar_t *current_source;
+    wchar_t *current_model;
     TranslationMode current_mode;
     bool reasoning_started;
     bool content_started;
@@ -82,14 +92,32 @@ static int scale_value(const App *app, int value) {
     return MulDiv(value, app->dpi, 96);
 }
 
+static const wchar_t *active_model_label(const App *app) {
+    LlmEndpoint endpoint;
+    if (app && config_get_active(&app->config, &endpoint) &&
+        endpoint.model && endpoint.model[0]) {
+        return endpoint.model;
+    }
+    return L"";
+}
+
+static void set_status_model(App *app, const wchar_t *model) {
+    SendMessageW(app->status, SB_SETTEXTW, 1,
+                 (LPARAM)(model ? model : L""));
+}
+
 static void set_status(App *app, const wchar_t *text) {
+    const wchar_t *model = app->current_model
+        ? app->current_model : active_model_label(app);
     SendMessageW(app->status, SB_SETTEXTW, 0, (LPARAM)(text ? text : L""));
-    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)L"");
+    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)model);
     SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)L"");
     SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)L"");
+    SendMessageW(app->status, SB_SETTEXTW, 4, (LPARAM)L"");
 }
 
 static void set_status_stats(App *app, const wchar_t *label,
+                             const wchar_t *model,
                              const TranslationStats *stats) {
     wchar_t tokens[128] = L"";
     wchar_t latency[160] = L"";
@@ -98,6 +126,7 @@ static void set_status_stats(App *app, const wchar_t *label,
     double generation_ms = 0.0;
     double tokens_per_second = 0.0;
     set_status(app, label);
+    if (model) set_status_model(app, model);
     if (!stats) return;
     total = stats->prompt_tokens + stats->completion_tokens;
     if (stats->has_usage) {
@@ -144,9 +173,9 @@ static void set_status_stats(App *app, const wchar_t *label,
                 L"%.2fs", stats->finished_ms / 1000.0);
         }
     }
-    SendMessageW(app->status, SB_SETTEXTW, 1, (LPARAM)tokens);
-    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)latency);
-    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)speed);
+    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)tokens);
+    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)latency);
+    SendMessageW(app->status, SB_SETTEXTW, 4, (LPARAM)speed);
 }
 
 static void set_live_phase_status(App *app, const wchar_t *phase) {
@@ -163,7 +192,74 @@ static void set_live_phase_status(App *app, const wchar_t *phase) {
         _snwprintf_s(latency, _countof(latency), _TRUNCATE,
             L"TTFT %.2fs", app->live_ttft_ms / 1000.0);
     }
-    SendMessageW(app->status, SB_SETTEXTW, 2, (LPARAM)latency);
+    SendMessageW(app->status, SB_SETTEXTW, 3, (LPARAM)latency);
+}
+
+static void free_model_options(App *app) {
+    size_t i;
+    if (!app) return;
+    for (i = 0; i < app->model_option_count; ++i) {
+        free(app->model_options[i].provider_id);
+        free(app->model_options[i].model);
+    }
+    free(app->model_options);
+    app->model_options = NULL;
+    app->model_option_count = 0;
+}
+
+static void refresh_model_combo(App *app) {
+    size_t i;
+    size_t j;
+    size_t total = 0;
+    int selected_index = 0;
+    LlmEndpoint active;
+    bool has_active;
+    if (!app || !app->model_combo) return;
+    free_model_options(app);
+    SendMessageW(app->model_combo, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < app->config.provider_count; ++i) {
+        const ProviderConfig *p = &app->config.providers[i];
+        if (!provider_is_complete(p)) continue;
+        total += p->model_count;
+    }
+    if (total == 0) {
+        SendMessageW(app->model_combo, CB_ADDSTRING, 0,
+                     (LPARAM)L"(No model configured)");
+        SendMessageW(app->model_combo, CB_SETCURSEL, 0, 0);
+        EnableWindow(app->model_combo, FALSE);
+        set_status_model(app, L"");
+        return;
+    }
+    app->model_options = (ModelOption *)calloc(total, sizeof(*app->model_options));
+    if (!app->model_options) return;
+    has_active = config_get_active(&app->config, &active);
+    for (i = 0; i < app->config.provider_count; ++i) {
+        const ProviderConfig *p = &app->config.providers[i];
+        const wchar_t *pname;
+        if (!provider_is_complete(p)) continue;
+        pname = provider_display_name(p);
+        for (j = 0; j < p->model_count; ++j) {
+            const wchar_t *model = p->models[j];
+            wchar_t label[320];
+            if (!model || !model[0]) continue;
+            _snwprintf_s(label, _countof(label), _TRUNCATE,
+                         L"%s · %s", pname, model);
+            SendMessageW(app->model_combo, CB_ADDSTRING, 0, (LPARAM)label);
+            app->model_options[app->model_option_count].provider_id =
+                tt_wcsdup(p->id);
+            app->model_options[app->model_option_count].model =
+                tt_wcsdup(model);
+            if (has_active && p->endpoint == active.endpoint &&
+                p->api_key == active.api_key &&
+                wcscmp(model, active.model) == 0) {
+                selected_index = (int)app->model_option_count;
+            }
+            ++app->model_option_count;
+        }
+    }
+    SendMessageW(app->model_combo, CB_SETCURSEL, (WPARAM)selected_index, 0);
+    EnableWindow(app->model_combo, !llm_is_running(&app->llm));
+    set_status_model(app, has_active ? active.model : L"");
 }
 
 static size_t visible_count(const App *app) {
@@ -351,21 +447,24 @@ static void layout_controls(App *app) {
     SendMessageW(app->status, WM_SIZE, 0, 0);
     {
         RECT status_rect;
-        int parts[4];
-        int tokens_width = scale_value(app, 205);
-        int latency_width = scale_value(app, 230);
-        int speed_width = scale_value(app, 140);
+        int parts[5];
+        int model_width = scale_value(app, 170);
+        int tokens_width = scale_value(app, 195);
+        int latency_width = scale_value(app, 220);
+        int speed_width = scale_value(app, 130);
         int status_width;
         GetWindowRect(app->status, &status_rect);
         status_height = status_rect.bottom - status_rect.top;
         status_width = status_rect.right - status_rect.left;
-        parts[0] = status_width - tokens_width - latency_width - speed_width;
-        if (parts[0] < scale_value(app, 140))
-            parts[0] = scale_value(app, 140);
-        parts[1] = parts[0] + tokens_width;
-        parts[2] = parts[1] + latency_width;
-        parts[3] = -1;
-        SendMessageW(app->status, SB_SETPARTS, 4, (LPARAM)parts);
+        parts[0] = status_width - model_width - tokens_width -
+                   latency_width - speed_width;
+        if (parts[0] < scale_value(app, 130))
+            parts[0] = scale_value(app, 130);
+        parts[1] = parts[0] + model_width;
+        parts[2] = parts[1] + tokens_width;
+        parts[3] = parts[2] + latency_width;
+        parts[4] = -1;
+        SendMessageW(app->status, SB_SETPARTS, 5, (LPARAM)parts);
     }
     work_height = height - status_height;
     left = app->left_width;
@@ -420,12 +519,28 @@ static void layout_controls(App *app) {
                (left_content_right - margin * 2 - gap) / 2,
                row_height, TRUE);
 
-    MoveWindow(app->settings_button,
-               width - margin - button_width, margin,
-               button_width, row_height, TRUE);
-    MoveWindow(app->translate_button,
-               width - margin * 2 - button_width * 2, margin,
-               button_width, row_height, TRUE);
+    {
+        int send_x = width - margin * 2 - button_width * 2;
+        int combo_width = send_x - gap - right_x;
+        int combo_max = scale_value(app, 360);
+        int combo_height = (int)SendMessageW(app->model_combo,
+            CB_GETITEMHEIGHT, (WPARAM)-1, 0) + GetSystemMetrics(SM_CYEDGE) * 2;
+        int combo_y;
+        if (combo_width > combo_max) combo_width = combo_max;
+        if (combo_width < scale_value(app, 100))
+            combo_width = scale_value(app, 100);
+        if (combo_height < scale_value(app, 18))
+            combo_height = scale_value(app, 18);
+        combo_y = margin + (row_height - combo_height) / 2;
+        MoveWindow(app->model_combo, right_x, combo_y,
+                   combo_width, combo_height, TRUE);
+        MoveWindow(app->settings_button,
+                   width - margin - button_width, margin,
+                   button_width, row_height, TRUE);
+        MoveWindow(app->translate_button,
+                   send_x, margin,
+                   button_width, row_height, TRUE);
+    }
 
     input_top = margin + row_height + gap;
     if (app->input_height < scale_value(app, 100))
@@ -445,6 +560,7 @@ static void layout_controls(App *app) {
 static void set_running_ui(App *app, bool running) {
     SetWindowTextW(app->translate_button, running ? L"&Stop" : L"&Send");
     EnableWindow(app->settings_button, !running);
+    EnableWindow(app->model_combo, !running && app->model_option_count > 0);
     EnableWindow(app->history_list, !running);
     EnableWindow(app->delete_button, !running);
     EnableWindow(app->clear_button, !running);
@@ -455,7 +571,9 @@ static void set_running_ui(App *app, bool running) {
 
 static void show_settings(App *app) {
     if (llm_is_running(&app->llm)) return;
-    config_show_dialog(app->window, &app->config);
+    if (settings_show_dialog(app->window, &app->config)) {
+        refresh_model_combo(app);
+    }
 }
 
 static bool begin_markdown_stream(App *app) {
@@ -475,14 +593,15 @@ static void set_output_theme(App *app, TintaBuiltinTheme theme) {
 static void begin_translation(App *app) {
     wchar_t *source;
     wchar_t *check;
+    LlmEndpoint endpoint;
     if (llm_is_running(&app->llm)) {
         set_status(app, L"Stopping...");
         llm_cancel(&app->llm);
         return;
     }
-    if (!config_is_complete(&app->config)) {
+    if (!config_get_active(&app->config, &endpoint)) {
         show_settings(app);
-        if (!config_is_complete(&app->config)) return;
+        if (!config_get_active(&app->config, &endpoint)) return;
     }
     source = tt_get_window_text(app->input);
     if (!source) return;
@@ -503,6 +622,8 @@ static void begin_translation(App *app) {
     cancel_search(app);
     free(app->current_source);
     app->current_source = source;
+    free(app->current_model);
+    app->current_model = tt_wcsdup(endpoint.model);
     app->current_mode = translation_detect_mode(source);
     app->reasoning_started = false;
     app->content_started = false;
@@ -511,9 +632,11 @@ static void begin_translation(App *app) {
     SetWindowTextW(app->output, L"");
     set_output_theme(app, OUTPUT_REASONING_THEME);
     if (!begin_markdown_stream(app) ||
-        !llm_start(&app->llm, app->window, &app->config,
+        !llm_start(&app->llm, app->window, &endpoint,
                    app->current_mode, source)) {
         SendMessageW(app->output, TMM_STREAM_CANCEL, 0, 0);
+        free(app->current_model);
+        app->current_model = NULL;
         set_status(app, L"Could not start translation.");
         return;
     }
@@ -545,6 +668,7 @@ static void restore_history(App *app, size_t index) {
             _TRUNCATE);
     }
     set_status_stats(app, label,
+        record.model ? record.model : L"",
         record.stats.has_usage || record.stats.has_first_output
             ? &record.stats : NULL);
     history_record_free(&record);
@@ -650,6 +774,10 @@ static bool create_controls(App *app) {
     app->clear_button = CreateWindowW(L"BUTTON", L"Clear All",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 1, 1,
         app->window, (HMENU)IDC_CLEAR, NULL, NULL);
+    app->model_combo = CreateWindowW(L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        0, 0, 1, 1, app->window, (HMENU)IDC_MODEL_COMBO, NULL, NULL);
     app->input = CreateWindowExW(WS_EX_CLIENTEDGE,
         TINTA_TEXT_EDITOR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_WANTRETURN | WS_VSCROLL,
@@ -670,8 +798,9 @@ static bool create_controls(App *app) {
         0, 0, 1, 1, app->window, (HMENU)IDC_STATUS, NULL, NULL);
     if (!app->search || !app->direction_combo || !app->date_enable ||
         !app->date_picker || !app->history_list || !app->delete_button ||
-        !app->clear_button || !app->input || !app->translate_button ||
-        !app->settings_button || !app->output || !app->status) return false;
+        !app->clear_button || !app->model_combo || !app->input ||
+        !app->translate_button || !app->settings_button || !app->output ||
+        !app->status) return false;
     app->font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     {
         LOGFONTW input_logfont;
@@ -691,8 +820,8 @@ static bool create_controls(App *app) {
     {
         HWND controls[] = {app->search, app->direction_combo, app->date_enable,
             app->date_picker, app->history_list, app->delete_button,
-            app->clear_button, app->input, app->translate_button,
-            app->settings_button, app->status};
+            app->clear_button, app->model_combo, app->input,
+            app->translate_button, app->settings_button, app->status};
         size_t i;
         for (i = 0; i < _countof(controls); ++i)
             SendMessageW(controls[i], WM_SETFONT, (WPARAM)app->font, TRUE);
@@ -825,6 +954,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             if (!create_controls(app)) return -1;
             SetTimer(window, HISTORY_CLOCK_TIMER, 30000, NULL);
             refresh_history_list(app);
+            refresh_model_combo(app);
+            set_status(app, L"Ready");
             if (!config_is_complete(&app->config))
                 PostMessageW(window, WM_APP_OPEN_SETTINGS, 0, 0);
             return 0;
@@ -847,6 +978,20 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                     return 0;
                 case IDC_SETTINGS:
                     if (HIWORD(wparam) == BN_CLICKED) show_settings(app);
+                    return 0;
+                case IDC_MODEL_COMBO:
+                    if (HIWORD(wparam) == CBN_SELCHANGE &&
+                        !llm_is_running(&app->llm)) {
+                        int sel = (int)SendMessageW(
+                            app->model_combo, CB_GETCURSEL, 0, 0);
+                        if (sel >= 0 && (size_t)sel < app->model_option_count) {
+                            const ModelOption *opt = &app->model_options[sel];
+                            config_set_active(&app->config, opt->provider_id,
+                                              opt->model);
+                            config_save(&app->config);
+                            set_status_model(app, opt->model);
+                        }
+                    }
                     return 0;
                 case IDC_DELETE:
                     if (HIWORD(wparam) == BN_CLICKED) delete_selected(app);
@@ -948,7 +1093,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                         translation_mode_direction(app->current_mode);
                     wchar_t status_label[96];
                     if (!history_append(&app->history, direction,
-                                        app->config.model,
+                                        app->current_model
+                                            ? app->current_model
+                                            : active_model_label(app),
                                         app->current_source, result,
                                         app->current_mode,
                                         &done->stats)) {
@@ -959,6 +1106,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                             _TRUNCATE, L"Complete · %s",
                             translation_mode_label(app->current_mode));
                         set_status_stats(app, status_label,
+                                         app->current_model
+                                             ? app->current_model
+                                             : active_model_label(app),
                                          &done->stats);
                     }
                 }
@@ -978,6 +1128,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             set_running_ui(app, false);
             free(app->current_source);
             app->current_source = NULL;
+            free(app->current_model);
+            app->current_model = NULL;
             free(done->error);
             free(done->full_utf8);
             free(done);
@@ -1147,6 +1299,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous,
     }
     free(app.visible_indices);
     free(app.current_source);
+    free(app.current_model);
+    free_model_options(&app);
     if (app.input_font) DeleteObject(app.input_font);
     history_free(&app.history);
     config_free(&app.config);

@@ -1,3 +1,4 @@
+#include "config.h"
 #include "util.h"
 #include "history.h"
 
@@ -32,6 +33,18 @@ int wmain(void) {
 
     url = tt_normalize_endpoint(L"https://host/v1/chat/completions");
     CHECK(url && wcscmp(url, L"https://host/v1/chat/completions") == 0);
+    free(url);
+
+    url = tt_models_endpoint(L" https://api.deepseek.com/v1/ ");
+    CHECK(url && wcscmp(url, L"https://api.deepseek.com/v1/models") == 0);
+    free(url);
+
+    url = tt_models_endpoint(L"https://api.deepseek.com/v1/chat/completions");
+    CHECK(url && wcscmp(url, L"https://api.deepseek.com/v1/models") == 0);
+    free(url);
+
+    url = tt_models_endpoint(L"https://api.deepseek.com/v1/models");
+    CHECK(url && wcscmp(url, L"https://api.deepseek.com/v1/models") == 0);
     free(url);
 
     CHECK(tt_contains_han(L"hello 中文"));
@@ -235,5 +248,74 @@ int wmain(void) {
     history_record_free(&record);
     DeleteFileW(history.path);
     history_free(&history);
+
+    {
+        AppConfig cfg;
+        AppConfig loaded;
+        AppConfig cloned;
+        ProviderConfig *p1;
+        ProviderConfig *p2;
+        LlmEndpoint ep;
+        wchar_t cfg_path[MAX_PATH * 2];
+        config_init(&cfg);
+        config_init(&loaded);
+        config_init(&cloned);
+        CHECK(!config_is_complete(&cfg));
+        p1 = config_add_provider(&cfg, L"DeepSeek",
+                                 L"https://api.deepseek.com/v1",
+                                 L"sk-secret-deepseek");
+        CHECK(p1 != NULL);
+        CHECK(provider_add_model(p1, L"deepseek-chat"));
+        CHECK(provider_add_model(p1, L"deepseek-reasoner"));
+        CHECK(provider_add_model(p1, L"deepseek-chat"));
+        CHECK(p1->model_count == 2);
+        p2 = config_add_provider(&cfg, L"OpenAI",
+                                 L"https://api.openai.com/v1",
+                                 L"sk-secret-openai");
+        CHECK(p2 != NULL);
+        CHECK(provider_add_model(p2, L"gpt-4o-mini"));
+        CHECK(config_set_active(&cfg, p2->id, L"gpt-4o-mini"));
+        CHECK(config_get_active(&cfg, &ep));
+        CHECK(wcscmp(ep.provider_name, L"OpenAI") == 0);
+        CHECK(wcscmp(ep.model, L"gpt-4o-mini") == 0);
+        CHECK(wcscmp(ep.api_key, L"sk-secret-openai") == 0);
+
+        _snwprintf_s(cfg_path, _countof(cfg_path), _TRUNCATE,
+                     L"%stinta-translate-providers-%lu.json",
+                     temporary, GetCurrentProcessId());
+        DeleteFileW(cfg_path);
+        CHECK(config_save_file(&cfg, cfg_path));
+        {
+            char raw[4096];
+            size_t n;
+            CHECK(_wfopen_s(&file, cfg_path, L"rb") == 0 && file);
+            n = fread(raw, 1, sizeof(raw) - 1, file);
+            raw[n] = '\0';
+            fclose(file);
+            file = NULL;
+            CHECK(strstr(raw, "sk-secret-deepseek") == NULL);
+            CHECK(strstr(raw, "sk-secret-openai") == NULL);
+            CHECK(strstr(raw, "protected_api_key") != NULL);
+        }
+        CHECK(config_load_file(&loaded, cfg_path));
+        CHECK(loaded.provider_count == 2);
+        CHECK(loaded.providers[0].model_count == 2);
+        CHECK(loaded.providers[1].model_count == 1);
+        CHECK(config_get_active(&loaded, &ep));
+        CHECK(wcscmp(ep.provider_name, L"OpenAI") == 0);
+        CHECK(wcscmp(ep.model, L"gpt-4o-mini") == 0);
+        CHECK(wcscmp(ep.api_key, L"sk-secret-openai") == 0);
+
+        CHECK(config_clone(&loaded, &cloned));
+        CHECK(config_remove_provider(&cloned, 1));
+        CHECK(config_get_active(&cloned, &ep));
+        CHECK(wcscmp(ep.provider_name, L"DeepSeek") == 0);
+        CHECK(wcscmp(ep.model, L"deepseek-chat") == 0);
+
+        DeleteFileW(cfg_path);
+        config_free(&cloned);
+        config_free(&loaded);
+        config_free(&cfg);
+    }
     return 0;
 }

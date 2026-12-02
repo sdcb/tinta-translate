@@ -67,7 +67,7 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *key = _wgetenv(L"TT_TEST_API_KEY");
     WNDCLASSW window_class;
     SmokeState state;
-    AppConfig config;
+    LlmEndpoint endpoint;
     HWND window;
     MSG message;
     if (!url || !model || !key || !url[0] || !model[0] || !key[0]) {
@@ -77,9 +77,11 @@ int wmain(int argc, wchar_t **argv) {
     memset(&state, 0, sizeof(state));
     state.expect_cancel = _wgetenv(L"TT_TEST_CANCEL") != NULL;
     llm_init(&state.client);
-    config.endpoint = (wchar_t *)url;
-    config.model = (wchar_t *)model;
-    config.api_key = (wchar_t *)key;
+    memset(&endpoint, 0, sizeof(endpoint));
+    endpoint.provider_name = L"Smoke";
+    endpoint.endpoint = url;
+    endpoint.model = model;
+    endpoint.api_key = key;
     memset(&window_class, 0, sizeof(window_class));
     window_class.lpfnWndProc = smoke_proc;
     window_class.hInstance = GetModuleHandleW(NULL);
@@ -90,7 +92,7 @@ int wmain(int argc, wchar_t **argv) {
     {
         const wchar_t *input = argc > 1 ? argv[1] : L"hello";
         TranslationMode mode = translation_detect_mode(input);
-        if (!window || !llm_start(&state.client, window, &config,
+        if (!window || !llm_start(&state.client, window, &endpoint,
                                   mode, input)) {
             llm_destroy(&state.client);
             return 2;

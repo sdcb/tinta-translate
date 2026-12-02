@@ -569,11 +569,14 @@ void llm_destroy(LlmClient *client) {
 }
 
 bool llm_start(LlmClient *client, HWND notify_window,
-               const AppConfig *config, TranslationMode mode,
+               const LlmEndpoint *endpoint, TranslationMode mode,
                const wchar_t *input) {
     WorkerArgs *args;
     uintptr_t thread;
-    if (!client || !notify_window || !config_is_complete(config) ||
+    if (!client || !notify_window || !endpoint ||
+        !endpoint->endpoint || !endpoint->endpoint[0] ||
+        !endpoint->model || !endpoint->model[0] ||
+        !endpoint->api_key || !endpoint->api_key[0] ||
         !input || !input[0]) return false;
     if (InterlockedCompareExchange(&client->running, 0, 0) != 0) return false;
     llm_acknowledge(client);
@@ -587,9 +590,9 @@ bool llm_start(LlmClient *client, HWND notify_window,
     if (!args) goto failed;
     args->client = client;
     args->notify = notify_window;
-    args->endpoint = tt_wcsdup(config->endpoint);
-    args->model = tt_wcsdup(config->model);
-    args->api_key = tt_wcsdup(config->api_key);
+    args->endpoint = tt_normalize_endpoint(endpoint->endpoint);
+    args->model = tt_wcsdup(endpoint->model);
+    args->api_key = tt_wcsdup(endpoint->api_key);
     args->input = tt_wcsdup(input);
     args->mode = mode;
     if (!args->endpoint || !args->model || !args->api_key || !args->input) {
@@ -599,6 +602,286 @@ bool llm_start(LlmClient *client, HWND notify_window,
     thread = _beginthreadex(NULL, 0, worker_main, args, 0, NULL);
     if (!thread) {
         free_worker_args(args);
+        goto failed;
+    }
+    client->thread = (HANDLE)thread;
+    return true;
+failed:
+    CloseHandle(client->cancel_event);
+    client->cancel_event = NULL;
+    InterlockedExchange(&client->running, 0);
+    return false;
+}
+
+typedef struct ModelsWorkerArgs {
+    LlmClient *client;
+    HWND notify;
+    wchar_t *endpoint;
+    wchar_t *api_key;
+} ModelsWorkerArgs;
+
+static void free_models_worker_args(ModelsWorkerArgs *args) {
+    if (!args) return;
+    free(args->endpoint);
+    if (args->api_key) {
+        SecureZeroMemory(args->api_key,
+                         (wcslen(args->api_key) + 1) * sizeof(wchar_t));
+    }
+    free(args->api_key);
+    free(args);
+}
+
+static int compare_wide_strings(const void *a, const void *b) {
+    const wchar_t *lhs = *(const wchar_t *const *)a;
+    const wchar_t *rhs = *(const wchar_t *const *)b;
+    return _wcsicmp(lhs, rhs);
+}
+
+void llm_models_message_free(LlmModelsMessage *message) {
+    size_t i;
+    if (!message) return;
+    free(message->error);
+    for (i = 0; i < message->model_count; ++i) free(message->models[i]);
+    free(message->models);
+    free(message);
+}
+
+static unsigned __stdcall models_worker_main(void *parameter) {
+    ModelsWorkerArgs *args = (ModelsWorkerArgs *)parameter;
+    LlmClient *client = args->client;
+    HINTERNET session = NULL;
+    HINTERNET connection = NULL;
+    HINTERNET request = NULL;
+    URL_COMPONENTS parts;
+    wchar_t *path = NULL;
+    wchar_t *authorization = NULL;
+    ByteBuffer body = {0};
+    LlmModelsMessage *done_message = NULL;
+    wchar_t *error = NULL;
+    wchar_t **models = NULL;
+    size_t model_count = 0;
+    bool success = false;
+    bool cancelled = false;
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+
+    memset(&parts, 0, sizeof(parts));
+    parts.dwStructSize = sizeof(parts);
+    parts.dwSchemeLength = (DWORD)-1;
+    parts.dwHostNameLength = (DWORD)-1;
+    parts.dwUrlPathLength = (DWORD)-1;
+    parts.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(args->endpoint, 0, 0, &parts)) {
+        error = error_message(L"Invalid endpoint", GetLastError());
+        goto done;
+    }
+    {
+        size_t path_length = parts.dwUrlPathLength + parts.dwExtraInfoLength;
+        path = (wchar_t *)calloc(path_length + 1, sizeof(wchar_t));
+        if (!path) goto memory_error;
+        if (parts.dwUrlPathLength)
+            memcpy(path, parts.lpszUrlPath,
+                   parts.dwUrlPathLength * sizeof(wchar_t));
+        if (parts.dwExtraInfoLength)
+            memcpy(path + parts.dwUrlPathLength, parts.lpszExtraInfo,
+                   parts.dwExtraInfoLength * sizeof(wchar_t));
+        if (!path[0]) wcscpy_s(path, path_length + 1, L"/");
+    }
+    session = WinHttpOpen(L"Tinta Translate/1.0",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        error = error_message(L"Could not initialize HTTP", GetLastError());
+        goto done;
+    }
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
+    {
+        wchar_t *host = (wchar_t *)calloc(parts.dwHostNameLength + 1,
+                                          sizeof(wchar_t));
+        if (!host) goto memory_error;
+        memcpy(host, parts.lpszHostName,
+               parts.dwHostNameLength * sizeof(wchar_t));
+        connection = WinHttpConnect(session, host, parts.nPort, 0);
+        free(host);
+    }
+    if (!connection) {
+        error = error_message(L"Could not connect", GetLastError());
+        goto done;
+    }
+    request = WinHttpOpenRequest(connection, L"GET", path, NULL,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!request) {
+        error = error_message(L"Could not create request", GetLastError());
+        goto done;
+    }
+    set_active_request(client, request);
+    if (args->api_key && args->api_key[0]) {
+        size_t count = wcslen(args->api_key) + 32;
+        authorization = (wchar_t *)calloc(count, sizeof(wchar_t));
+        if (!authorization) goto memory_error;
+        _snwprintf_s(authorization, count, _TRUNCATE,
+                     L"Authorization: Bearer %s", args->api_key);
+        if (!WinHttpAddRequestHeaders(request, authorization, (DWORD)-1L,
+                                      WINHTTP_ADDREQ_FLAG_ADD |
+                                      WINHTTP_ADDREQ_FLAG_REPLACE)) {
+            error = error_message(L"Could not add auth header", GetLastError());
+            goto done;
+        }
+    }
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request, NULL)) {
+        if (WaitForSingleObject(client->cancel_event, 0) == WAIT_OBJECT_0)
+            cancelled = true;
+        else
+            error = error_message(L"Request failed", GetLastError());
+        goto done;
+    }
+    if (!WinHttpQueryHeaders(request,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+        WINHTTP_NO_HEADER_INDEX)) {
+        error = error_message(L"Could not read HTTP status", GetLastError());
+        goto done;
+    }
+    if (!read_all(request, &body, client->cancel_event)) {
+        if (WaitForSingleObject(client->cancel_event, 0) == WAIT_OBJECT_0)
+            cancelled = true;
+        else
+            error = error_message(L"Could not read response", GetLastError());
+        goto done;
+    }
+    if (status < 200 || status >= 300) {
+        error = http_error_from_body(status, &body);
+        goto done;
+    }
+    {
+        cJSON *root = body.data ? cJSON_ParseWithLength(body.data, body.length)
+                                : NULL;
+        cJSON *data = root ? cJSON_GetObjectItemCaseSensitive(root, "data")
+                           : NULL;
+        cJSON *item = NULL;
+        size_t capacity = 0;
+        if (!cJSON_IsArray(data)) {
+            cJSON_Delete(root);
+            error = tt_wcsdup(L"Invalid /models response (missing data array).");
+            goto done;
+        }
+        cJSON_ArrayForEach(item, data) {
+            cJSON *id_json = cJSON_IsObject(item)
+                ? cJSON_GetObjectItemCaseSensitive(item, "id") : NULL;
+            wchar_t *id_w;
+            bool duplicate = false;
+            size_t i;
+            if (!cJSON_IsString(id_json) || !id_json->valuestring ||
+                !id_json->valuestring[0]) continue;
+            id_w = tt_wide_from_utf8(id_json->valuestring);
+            if (!id_w) continue;
+            tt_trim_wide_in_place(id_w);
+            if (!id_w[0]) {
+                free(id_w);
+                continue;
+            }
+            for (i = 0; i < model_count; ++i) {
+                if (_wcsicmp(models[i], id_w) == 0) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                free(id_w);
+                continue;
+            }
+            if (model_count >= capacity) {
+                size_t next = capacity ? capacity * 2 : 32;
+                wchar_t **grown = (wchar_t **)realloc(
+                    models, next * sizeof(*grown));
+                if (!grown) {
+                    free(id_w);
+                    cJSON_Delete(root);
+                    goto memory_error;
+                }
+                models = grown;
+                capacity = next;
+            }
+            models[model_count++] = id_w;
+        }
+        cJSON_Delete(root);
+        if (model_count > 1) {
+            qsort(models, model_count, sizeof(*models), compare_wide_strings);
+        }
+        success = true;
+    }
+    goto done;
+memory_error:
+    error = tt_wcsdup(L"Not enough memory to fetch models.");
+done:
+    if (request) close_active_request(client, request);
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+    done_message = (LlmModelsMessage *)calloc(1, sizeof(*done_message));
+    if (done_message) {
+        done_message->success = success;
+        done_message->cancelled = cancelled;
+        done_message->error = error;
+        error = NULL;
+        done_message->models = models;
+        done_message->model_count = model_count;
+        models = NULL;
+        model_count = 0;
+    }
+    {
+        size_t i;
+        for (i = 0; i < model_count; ++i) free(models[i]);
+        free(models);
+    }
+    free(error);
+    free(path);
+    if (authorization) {
+        SecureZeroMemory(authorization,
+            (wcslen(authorization) + 1) * sizeof(wchar_t));
+    }
+    free(authorization);
+    free(body.data);
+    {
+        HWND notify = args->notify;
+        free_models_worker_args(args);
+        InterlockedExchange(&client->running, 0);
+        if (done_message && !PostMessageW(notify, WM_APP_LLM_MODELS_DONE, 0,
+                                          (LPARAM)done_message)) {
+            llm_models_message_free(done_message);
+        }
+    }
+    return 0;
+}
+
+bool llm_fetch_models_start(LlmClient *client, HWND notify_window,
+                            const wchar_t *endpoint, const wchar_t *api_key) {
+    ModelsWorkerArgs *args;
+    uintptr_t thread;
+    if (!client || !notify_window || !endpoint || !endpoint[0]) return false;
+    if (InterlockedCompareExchange(&client->running, 0, 0) != 0) return false;
+    llm_acknowledge(client);
+    if (InterlockedCompareExchange(&client->running, 1, 0) != 0) return false;
+    client->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!client->cancel_event) {
+        InterlockedExchange(&client->running, 0);
+        return false;
+    }
+    args = (ModelsWorkerArgs *)calloc(1, sizeof(*args));
+    if (!args) goto failed;
+    args->client = client;
+    args->notify = notify_window;
+    args->endpoint = tt_models_endpoint(endpoint);
+    args->api_key = tt_wcsdup(api_key ? api_key : L"");
+    if (!args->endpoint || !args->api_key) {
+        free_models_worker_args(args);
+        goto failed;
+    }
+    thread = _beginthreadex(NULL, 0, models_worker_main, args, 0, NULL);
+    if (!thread) {
+        free_models_worker_args(args);
         goto failed;
     }
     client->thread = (HANDLE)thread;
