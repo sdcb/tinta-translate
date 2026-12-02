@@ -1,0 +1,3 @@
+[submodule "vendor/tinta-core"]
+	path = vendor/tinta-core
+	url = https://github.com/sdcb/tinta-core.git

@@ -24,6 +24,14 @@ is used only by the optional API smoke-test command shown below.
 
 ## Build
 
+Clone the repository with its `tinta-core` submodule:
+
+    git clone --recurse-submodules https://github.com/sdcb/tinta-translate.git
+
+For an existing checkout, initialize or update the submodule after pulling:
+
+    git submodule update --init
+
 Open an x64 developer command prompt, or initialize the compiler in the
 current shell.
 

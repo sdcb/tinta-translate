@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - .github/workflows/build.yml
+      - .gitmodules
       - CMakeLists.txt
       - README.md
       - THIRD_PARTY_NOTICES.md
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/build.yml
+      - .gitmodules
       - CMakeLists.txt
       - README.md
       - THIRD_PARTY_NOTICES.md
@@ -39,6 +41,8 @@ jobs:
             run_tests: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
 
       - name: Configure
         run: >-
@@ -80,6 +84,8 @@ jobs:
             mingw_dir: mingw32
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
 
       - name: Download MinGW
         run: |
