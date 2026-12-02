@@ -8,8 +8,12 @@
 static const wchar_t COMMON_PROMPT[] =
     L"You are a precise English-Chinese translator. The application has "
     L"already classified the input and selected the task. Follow that task "
-    L"exactly. Return concise Markdown only. Do not add a preface, meta "
-    L"commentary, or unrelated explanation.";
+    L"exactly. Your output is rendered as Markdown. Preserve existing "
+    L"Markdown structure when present; when the input is plain text, add "
+    L"light, context-appropriate Markdown (headings, lists, paragraph breaks, "
+    L"emphasis) for readability without altering meaning or over-formatting "
+    L"simple sentences. Return concise Markdown only. Do not add a preface, "
+    L"meta commentary, or unrelated explanation.";
 
 static const wchar_t ZH_TERM_PROMPT[] =
     L"Task: The input is a Chinese word or short expression. Give its common "

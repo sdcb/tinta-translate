@@ -101,6 +101,8 @@ int wmain(void) {
               L"Future officially announced today.") == TRANSLATION_EN_TEXT);
     prompt = translation_build_system_prompt(TRANSLATION_ZH_TEXT);
     CHECK(prompt && wcsstr(prompt, L"already classified") != NULL);
+    CHECK(wcsstr(prompt, L"rendered as Markdown") != NULL);
+    CHECK(wcsstr(prompt, L"when the input is plain text") != NULL);
     CHECK(wcsstr(prompt, L"Translate the Chinese sentence") != NULL);
     free(prompt);
     prompt = translation_build_system_prompt(TRANSLATION_ZH_TERM);
