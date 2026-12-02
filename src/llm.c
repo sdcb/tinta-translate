@@ -15,6 +15,7 @@ typedef struct WorkerArgs {
     wchar_t *endpoint;
     wchar_t *model;
     wchar_t *api_key;
+    wchar_t *reasoning_effort;
     wchar_t *input;
     TranslationMode mode;
 } WorkerArgs;
@@ -80,6 +81,7 @@ static void free_worker_args(WorkerArgs *args) {
             (wcslen(args->api_key) + 1) * sizeof(wchar_t));
     }
     free(args->api_key);
+    free(args->reasoning_effort);
     free(args->input);
     free(args);
 }
@@ -102,11 +104,16 @@ static char *build_request_json(const WorkerArgs *args) {
     cJSON *user = NULL;
     cJSON *stream_options = NULL;
     char *model = NULL;
+    char *effort = NULL;
     char *prompt = NULL;
     char *input = NULL;
     wchar_t *prompt_wide = NULL;
     char *result = NULL;
     model = tt_utf8_from_wide(args->model);
+    if (args->reasoning_effort && args->reasoning_effort[0]) {
+        effort = tt_utf8_from_wide(args->reasoning_effort);
+        if (!effort) goto done;
+    }
     prompt_wide = translation_build_system_prompt(args->mode);
     prompt = tt_utf8_from_wide(prompt_wide);
     input = tt_utf8_from_wide(args->input);
@@ -118,6 +125,7 @@ static char *build_request_json(const WorkerArgs *args) {
     stream_options = cJSON_CreateObject();
     if (!root || !messages || !system || !user || !stream_options) goto done;
     if (!cJSON_AddStringToObject(root, "model", model) ||
+        (effort && !cJSON_AddStringToObject(root, "reasoning_effort", effort)) ||
         !cJSON_AddBoolToObject(root, "stream", 1) ||
         !cJSON_AddBoolToObject(stream_options, "include_usage", 1) ||
         !cJSON_AddStringToObject(system, "role", "system") ||
@@ -140,6 +148,7 @@ done:
     cJSON_Delete(stream_options);
     cJSON_Delete(root);
     free(model);
+    free(effort);
     free(prompt);
     free(input);
     free(prompt_wide);
@@ -593,6 +602,13 @@ bool llm_start(LlmClient *client, HWND notify_window,
     args->endpoint = tt_normalize_endpoint(endpoint->endpoint);
     args->model = tt_wcsdup(endpoint->model);
     args->api_key = tt_wcsdup(endpoint->api_key);
+    if (endpoint->reasoning_effort && endpoint->reasoning_effort[0]) {
+        args->reasoning_effort = tt_wcsdup(endpoint->reasoning_effort);
+        if (!args->reasoning_effort) {
+            free_worker_args(args);
+            goto failed;
+        }
+    }
     args->input = tt_wcsdup(input);
     args->mode = mode;
     if (!args->endpoint || !args->model || !args->api_key || !args->input) {

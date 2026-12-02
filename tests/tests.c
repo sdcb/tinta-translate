@@ -280,11 +280,13 @@ int wmain(void) {
                                  L"sk-secret-openai");
         CHECK(p2 != NULL);
         CHECK(provider_add_model(p2, L"gpt-4o-mini"));
+        CHECK(provider_set_model_reasoning_effort(p2, 0, L"xhigh"));
         CHECK(config_set_active(&cfg, p2->id, L"gpt-4o-mini"));
         CHECK(config_get_active(&cfg, &ep));
         CHECK(wcscmp(ep.provider_name, L"OpenAI") == 0);
         CHECK(wcscmp(ep.model, L"gpt-4o-mini") == 0);
         CHECK(wcscmp(ep.api_key, L"sk-secret-openai") == 0);
+        CHECK(ep.reasoning_effort && wcscmp(ep.reasoning_effort, L"xhigh") == 0);
 
         _snwprintf_s(cfg_path, _countof(cfg_path), _TRUNCATE,
                      L"%stinta-translate-providers-%lu.json",
@@ -302,6 +304,8 @@ int wmain(void) {
             CHECK(strstr(raw, "sk-secret-deepseek") == NULL);
             CHECK(strstr(raw, "sk-secret-openai") == NULL);
             CHECK(strstr(raw, "protected_api_key") != NULL);
+            CHECK(strstr(raw, "\"reasoning_effort\"") != NULL);
+            CHECK(strstr(raw, "\"xhigh\"") != NULL);
         }
         CHECK(config_load_file(&loaded, cfg_path));
         CHECK(loaded.provider_count == 2);
@@ -311,12 +315,19 @@ int wmain(void) {
         CHECK(wcscmp(ep.provider_name, L"OpenAI") == 0);
         CHECK(wcscmp(ep.model, L"gpt-4o-mini") == 0);
         CHECK(wcscmp(ep.api_key, L"sk-secret-openai") == 0);
+        CHECK(ep.reasoning_effort && wcscmp(ep.reasoning_effort, L"xhigh") == 0);
 
         CHECK(config_clone(&loaded, &cloned));
+        CHECK(config_get_active(&cloned, &ep));
+        CHECK(ep.reasoning_effort && wcscmp(ep.reasoning_effort, L"xhigh") == 0);
+        CHECK(provider_set_model_reasoning_effort(&cloned.providers[1], 0, NULL));
+        CHECK(config_get_active(&cloned, &ep));
+        CHECK(ep.reasoning_effort == NULL);
         CHECK(config_remove_provider(&cloned, 1));
         CHECK(config_get_active(&cloned, &ep));
         CHECK(wcscmp(ep.provider_name, L"DeepSeek") == 0);
         CHECK(wcscmp(ep.model, L"deepseek-chat") == 0);
+        CHECK(ep.reasoning_effort == NULL);
 
         DeleteFileW(cfg_path);
         config_free(&cloned);

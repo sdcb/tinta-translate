@@ -20,6 +20,13 @@ static void free_secret(wchar_t *value) {
     free(value);
 }
 
+static void model_config_free(ModelConfig *model) {
+    if (!model) return;
+    free(model->id);
+    free(model->reasoning_effort);
+    memset(model, 0, sizeof(*model));
+}
+
 static void provider_free(ProviderConfig *provider) {
     size_t i;
     if (!provider) return;
@@ -27,7 +34,9 @@ static void provider_free(ProviderConfig *provider) {
     free(provider->name);
     free(provider->endpoint);
     free_secret(provider->api_key);
-    for (i = 0; i < provider->model_count; ++i) free(provider->models[i]);
+    for (i = 0; i < provider->model_count; ++i) {
+        model_config_free(&provider->models[i]);
+    }
     free(provider->models);
     memset(provider, 0, sizeof(*provider));
 }
@@ -277,13 +286,20 @@ bool config_clone(const AppConfig *source, AppConfig *dest) {
             if (!dst->id || !dst->name || !dst->endpoint || !dst->api_key)
                 goto fail;
             if (src->model_count > 0) {
-                dst->models = (wchar_t **)calloc(src->model_count,
-                                                 sizeof(*dst->models));
+                dst->models = (ModelConfig *)calloc(src->model_count,
+                                                    sizeof(*dst->models));
                 if (!dst->models) goto fail;
                 dst->model_count = src->model_count;
                 for (j = 0; j < src->model_count; ++j) {
-                    dst->models[j] = tt_wcsdup(src->models[j]);
-                    if (!dst->models[j]) goto fail;
+                    dst->models[j].id = tt_wcsdup(
+                        src->models[j].id ? src->models[j].id : L"");
+                    if (!dst->models[j].id) goto fail;
+                    if (src->models[j].reasoning_effort &&
+                        src->models[j].reasoning_effort[0]) {
+                        dst->models[j].reasoning_effort =
+                            tt_wcsdup(src->models[j].reasoning_effort);
+                        if (!dst->models[j].reasoning_effort) goto fail;
+                    }
                 }
             }
         }
@@ -335,7 +351,8 @@ bool provider_has_model(const ProviderConfig *provider, const wchar_t *model) {
     size_t i;
     if (!provider || !model || !model[0]) return false;
     for (i = 0; i < provider->model_count; ++i) {
-        if (provider->models[i] && _wcsicmp(provider->models[i], model) == 0) {
+        if (provider->models[i].id &&
+            _wcsicmp(provider->models[i].id, model) == 0) {
             return true;
         }
     }
@@ -344,7 +361,7 @@ bool provider_has_model(const ProviderConfig *provider, const wchar_t *model) {
 
 bool provider_add_model(ProviderConfig *provider, const wchar_t *model) {
     wchar_t *copy;
-    wchar_t **grown;
+    ModelConfig *grown;
     if (!provider || !model) return false;
     copy = tt_wcsdup(model);
     if (!copy) return false;
@@ -357,26 +374,47 @@ bool provider_add_model(ProviderConfig *provider, const wchar_t *model) {
         free(copy);
         return true;
     }
-    grown = (wchar_t **)realloc(
+    grown = (ModelConfig *)realloc(
         provider->models, (provider->model_count + 1) * sizeof(*grown));
     if (!grown) {
         free(copy);
         return false;
     }
     provider->models = grown;
-    provider->models[provider->model_count++] = copy;
+    memset(&provider->models[provider->model_count], 0,
+           sizeof(provider->models[provider->model_count]));
+    provider->models[provider->model_count++].id = copy;
     return true;
 }
 
 bool provider_remove_model(ProviderConfig *provider, size_t index) {
     if (!provider || index >= provider->model_count) return false;
-    free(provider->models[index]);
+    model_config_free(&provider->models[index]);
     if (index + 1 < provider->model_count) {
         memmove(&provider->models[index], &provider->models[index + 1],
                 (provider->model_count - index - 1) *
                 sizeof(*provider->models));
     }
     --provider->model_count;
+    return true;
+}
+
+bool provider_set_model_reasoning_effort(ProviderConfig *provider,
+                                         size_t index,
+                                         const wchar_t *reasoning_effort) {
+    wchar_t *copy = NULL;
+    if (!provider || index >= provider->model_count) return false;
+    if (reasoning_effort && reasoning_effort[0]) {
+        copy = tt_wcsdup(reasoning_effort);
+        if (!copy) return false;
+        tt_trim_wide_in_place(copy);
+        if (!copy[0]) {
+            free(copy);
+            copy = NULL;
+        }
+    }
+    free(provider->models[index].reasoning_effort);
+    provider->models[index].reasoning_effort = copy;
     return true;
 }
 
@@ -388,7 +426,7 @@ bool provider_is_complete(const ProviderConfig *provider) {
         return false;
     }
     for (i = 0; i < provider->model_count; ++i) {
-        if (provider->models[i] && provider->models[i][0]) return true;
+        if (provider->models[i].id && provider->models[i].id[0]) return true;
     }
     return false;
 }
@@ -427,7 +465,7 @@ bool config_get_active(const AppConfig *config, LlmEndpoint *out) {
     size_t i;
     size_t j;
     const ProviderConfig *selected = NULL;
-    const wchar_t *selected_model = NULL;
+    const ModelConfig *selected_model = NULL;
     if (!config) return false;
     if (config->active_provider_id && config->active_provider_id[0]) {
         for (i = 0; i < config->provider_count; ++i) {
@@ -441,17 +479,17 @@ bool config_get_active(const AppConfig *config, LlmEndpoint *out) {
     }
     if (selected && config->active_model && config->active_model[0]) {
         for (j = 0; j < selected->model_count; ++j) {
-            if (selected->models[j] &&
-                wcscmp(selected->models[j], config->active_model) == 0) {
-                selected_model = selected->models[j];
+            if (selected->models[j].id &&
+                wcscmp(selected->models[j].id, config->active_model) == 0) {
+                selected_model = &selected->models[j];
                 break;
             }
         }
     }
     if (selected && !selected_model) {
         for (j = 0; j < selected->model_count; ++j) {
-            if (selected->models[j] && selected->models[j][0]) {
-                selected_model = selected->models[j];
+            if (selected->models[j].id && selected->models[j].id[0]) {
+                selected_model = &selected->models[j];
                 break;
             }
         }
@@ -461,21 +499,22 @@ bool config_get_active(const AppConfig *config, LlmEndpoint *out) {
             const ProviderConfig *p = &config->providers[i];
             if (!provider_is_complete(p)) continue;
             for (j = 0; j < p->model_count; ++j) {
-                if (p->models[j] && p->models[j][0]) {
+                if (p->models[j].id && p->models[j].id[0]) {
                     selected = p;
-                    selected_model = p->models[j];
+                    selected_model = &p->models[j];
                     break;
                 }
             }
             if (selected) break;
         }
     }
-    if (!selected || !selected_model) return false;
+    if (!selected || !selected_model || !selected_model->id) return false;
     if (out) {
         out->provider_name = provider_display_name(selected);
         out->endpoint = selected->endpoint;
-        out->model = selected_model;
+        out->model = selected_model->id;
         out->api_key = selected->api_key;
+        out->reasoning_effort = selected_model->reasoning_effort;
     }
     return true;
 }
@@ -591,6 +630,29 @@ bool config_load_file(AppConfig *config, const wchar_t *path) {
                             provider_add_model(provider, m);
                             free(m);
                         }
+                    } else if (cJSON_IsObject(model_item)) {
+                        cJSON *mid = cJSON_GetObjectItemCaseSensitive(
+                            model_item, "id");
+                        cJSON *effort = cJSON_GetObjectItemCaseSensitive(
+                            model_item, "reasoning_effort");
+                        if (cJSON_IsString(mid) && mid->valuestring &&
+                            mid->valuestring[0]) {
+                            wchar_t *m = tt_wide_from_utf8(mid->valuestring);
+                            wchar_t *e = (cJSON_IsString(effort) &&
+                                          effort->valuestring &&
+                                          effort->valuestring[0])
+                                ? tt_wide_from_utf8(effort->valuestring) : NULL;
+                            if (m) {
+                                size_t before = provider->model_count;
+                                if (provider_add_model(provider, m) && e &&
+                                    provider->model_count > before) {
+                                    provider_set_model_reasoning_effort(
+                                        provider, provider->model_count - 1, e);
+                                }
+                                free(m);
+                            }
+                            free(e);
+                        }
                     }
                 }
             }
@@ -673,21 +735,40 @@ bool config_save_file(const AppConfig *config, const wchar_t *path) {
             goto done;
         }
         for (j = 0; j < p->model_count; ++j) {
-            char *model_u = tt_utf8_from_wide(p->models[j]);
-            cJSON *str;
+            char *model_u = tt_utf8_from_wide(p->models[j].id);
+            cJSON *entry = NULL;
             if (!model_u) {
                 cJSON_Delete(obj);
                 cJSON_Delete(models);
                 goto done;
             }
-            str = cJSON_CreateString(model_u);
+            if (p->models[j].reasoning_effort &&
+                p->models[j].reasoning_effort[0]) {
+                char *effort_u =
+                    tt_utf8_from_wide(p->models[j].reasoning_effort);
+                entry = cJSON_CreateObject();
+                if (!effort_u || !entry ||
+                    !cJSON_AddStringToObject(entry, "id", model_u) ||
+                    !cJSON_AddStringToObject(
+                        entry, "reasoning_effort", effort_u)) {
+                    free(model_u);
+                    free(effort_u);
+                    cJSON_Delete(entry);
+                    cJSON_Delete(obj);
+                    cJSON_Delete(models);
+                    goto done;
+                }
+                free(effort_u);
+            } else {
+                entry = cJSON_CreateString(model_u);
+            }
             free(model_u);
-            if (!str) {
+            if (!entry) {
                 cJSON_Delete(obj);
                 cJSON_Delete(models);
                 goto done;
             }
-            cJSON_AddItemToArray(models, str);
+            cJSON_AddItemToArray(models, entry);
         }
         cJSON_AddItemToObject(obj, "models", models);
         cJSON_AddItemToArray(providers, obj);

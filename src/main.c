@@ -336,11 +336,17 @@ static void refresh_model_combo(App *app) {
         if (!provider_is_complete(p)) continue;
         pname = provider_display_name(p);
         for (j = 0; j < p->model_count; ++j) {
-            const wchar_t *model = p->models[j];
+            const wchar_t *model = p->models[j].id;
+            const wchar_t *effort = p->models[j].reasoning_effort;
             wchar_t label[320];
             if (!model || !model[0]) continue;
-            _snwprintf_s(label, _countof(label), _TRUNCATE,
-                         L"%s · %s", pname, model);
+            if (effort && effort[0]) {
+                _snwprintf_s(label, _countof(label), _TRUNCATE,
+                             L"%s · %s (%s)", pname, model, effort);
+            } else {
+                _snwprintf_s(label, _countof(label), _TRUNCATE,
+                             L"%s · %s", pname, model);
+            }
             SendMessageW(app->model_combo, CB_ADDSTRING, 0, (LPARAM)label);
             app->model_options[app->model_option_count].provider_id =
                 tt_wcsdup(p->id);

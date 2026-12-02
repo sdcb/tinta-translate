@@ -160,6 +160,69 @@ static void set_status_text(HWND dialog, const wchar_t *text) {
     SetDlgItemTextW(dialog, IDC_TEST_STATUS, text ? text : L"");
 }
 
+static const wchar_t *const REASONING_EFFORT_OPTIONS[] = {
+    L"(Default)",
+    L"none",
+    L"low",
+    L"medium",
+    L"high",
+    L"xhigh",
+    L"max"
+};
+
+static void format_model_list_label(const ModelConfig *model,
+                                    wchar_t *buffer, size_t count) {
+    if (!buffer || count == 0) return;
+    if (!model || !model->id) {
+        buffer[0] = L'\0';
+        return;
+    }
+    if (model->reasoning_effort && model->reasoning_effort[0]) {
+        _snwprintf_s(buffer, count, _TRUNCATE, L"%s (%s)",
+                     model->id, model->reasoning_effort);
+    } else {
+        wcsncpy_s(buffer, count, model->id, _TRUNCATE);
+    }
+}
+
+static int reasoning_effort_to_index(const wchar_t *effort) {
+    size_t i;
+    if (!effort || !effort[0]) return 0;
+    for (i = 1; i < _countof(REASONING_EFFORT_OPTIONS); ++i) {
+        if (_wcsicmp(effort, REASONING_EFFORT_OPTIONS[i]) == 0) {
+            return (int)i;
+        }
+    }
+    return 0;
+}
+
+static void sync_reasoning_effort_combo(HWND dialog,
+                                        SettingsDialogState *state) {
+    HWND combo = GetDlgItem(dialog, IDC_REASONING_EFFORT);
+    const ProviderConfig *provider = current_provider(state);
+    bool busy = state->async_mode != ASYNC_NONE;
+    int sel = -1;
+    bool has_model = false;
+    if (!combo) return;
+    if (provider && provider->model_count > 0) {
+        sel = (int)SendDlgItemMessageW(dialog, IDC_MODEL_LIST,
+                                       LB_GETCURSEL, 0, 0);
+        has_model = sel >= 0 && (size_t)sel < provider->model_count;
+    }
+    {
+        bool prev_syncing = state->syncing_fields;
+        state->syncing_fields = true;
+        SendMessageW(combo, CB_SETCURSEL,
+                     (WPARAM)(has_model
+                         ? reasoning_effort_to_index(
+                               provider->models[sel].reasoning_effort)
+                         : 0),
+                     0);
+        state->syncing_fields = prev_syncing;
+    }
+    EnableWindow(combo, !busy && has_model);
+}
+
 static void update_controls_enabled(HWND dialog, SettingsDialogState *state) {
     bool has_provider = current_provider(state) != NULL;
     bool busy = state->async_mode != ASYNC_NONE;
@@ -184,6 +247,7 @@ static void update_controls_enabled(HWND dialog, SettingsDialogState *state) {
     SetDlgItemTextW(dialog, IDC_TEST_CONNECTION,
                     state->async_mode == ASYNC_TESTING
                         ? L"Stop Test" : L"Test Connection");
+    sync_reasoning_effort_combo(dialog, state);
 }
 
 static void refresh_model_list(HWND dialog, SettingsDialogState *state,
@@ -192,9 +256,14 @@ static void refresh_model_list(HWND dialog, SettingsDialogState *state,
     const ProviderConfig *provider = current_provider(state);
     size_t i;
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    if (!provider) return;
+    if (!provider) {
+        sync_reasoning_effort_combo(dialog, state);
+        return;
+    }
     for (i = 0; i < provider->model_count; ++i) {
-        SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)provider->models[i]);
+        wchar_t label[320];
+        format_model_list_label(&provider->models[i], label, _countof(label));
+        SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label);
     }
     if (provider->model_count > 0) {
         if (select_index < 0) select_index = 0;
@@ -203,6 +272,7 @@ static void refresh_model_list(HWND dialog, SettingsDialogState *state,
         }
         SendMessageW(list, LB_SETCURSEL, (WPARAM)select_index, 0);
     }
+    sync_reasoning_effort_combo(dialog, state);
 }
 
 static void load_selected_provider_fields(HWND dialog,
@@ -306,13 +376,14 @@ static void start_or_stop_test(HWND dialog, SettingsDialogState *state) {
     if (api_key) tt_trim_wide_in_place(api_key);
     sel = (int)SendDlgItemMessageW(dialog, IDC_MODEL_LIST, LB_GETCURSEL, 0, 0);
     if (sel >= 0 && (size_t)sel < provider->model_count) {
-        model = tt_wcsdup(provider->models[sel]);
+        model = tt_wcsdup(provider->models[sel].id);
     } else {
         model = tt_get_window_text(GetDlgItem(dialog, IDC_MODEL_INPUT));
         if (model) tt_trim_wide_in_place(model);
         if ((!model || !model[0]) && provider->model_count > 0) {
             free(model);
-            model = tt_wcsdup(provider->models[0]);
+            sel = 0;
+            model = tt_wcsdup(provider->models[0].id);
         }
     }
     if (!endpoint || !endpoint[0] || !api_key || !api_key[0] ||
@@ -326,6 +397,9 @@ static void start_or_stop_test(HWND dialog, SettingsDialogState *state) {
     ep.endpoint = endpoint;
     ep.model = model;
     ep.api_key = api_key;
+    if (sel >= 0 && (size_t)sel < provider->model_count) {
+        ep.reasoning_effort = provider->models[sel].reasoning_effort;
+    }
     state->test_content_bytes = 0;
     state->test_ttft_ms = 0.0;
     if (!llm_start(&state->client, dialog, &ep, TRANSLATION_EN_TERM, L"hello")) {
@@ -446,6 +520,12 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
             SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)state);
             SendDlgItemMessageW(dialog, IDC_MODEL_INPUT, EM_SETCUEBANNER,
                                 TRUE, (LPARAM)L"Model ID (e.g. deepseek-chat)");
+            for (i = 0; i < _countof(REASONING_EFFORT_OPTIONS); ++i) {
+                SendDlgItemMessageW(dialog, IDC_REASONING_EFFORT, CB_ADDSTRING,
+                                    0, (LPARAM)REASONING_EFFORT_OPTIONS[i]);
+            }
+            SendDlgItemMessageW(dialog, IDC_REASONING_EFFORT, CB_SETCURSEL,
+                                0, 0);
             if (state->working.provider_count == 0) {
                 config_add_provider(&state->working, L"Default", L"", L"");
             }
@@ -519,6 +599,43 @@ static INT_PTR CALLBACK settings_proc(HWND dialog, UINT message,
                         }
                         refresh_provider_list(dialog, state, next);
                         set_status_text(dialog, L"");
+                    }
+                    return TRUE;
+                case IDC_MODEL_LIST:
+                    if (HIWORD(wparam) == LBN_SELCHANGE) {
+                        sync_reasoning_effort_combo(dialog, state);
+                    }
+                    return TRUE;
+                case IDC_REASONING_EFFORT:
+                    if (HIWORD(wparam) == CBN_SELCHANGE &&
+                        !state->syncing_fields) {
+                        ProviderConfig *provider = current_provider(state);
+                        int model_sel = (int)SendDlgItemMessageW(
+                            dialog, IDC_MODEL_LIST, LB_GETCURSEL, 0, 0);
+                        int effort_sel = (int)SendDlgItemMessageW(
+                            dialog, IDC_REASONING_EFFORT, CB_GETCURSEL, 0, 0);
+                        if (provider && model_sel >= 0 &&
+                            (size_t)model_sel < provider->model_count) {
+                            const wchar_t *effort =
+                                (effort_sel > 0 &&
+                                 (size_t)effort_sel <
+                                     _countof(REASONING_EFFORT_OPTIONS))
+                                ? REASONING_EFFORT_OPTIONS[effort_sel] : NULL;
+                            if (provider_set_model_reasoning_effort(
+                                    provider, (size_t)model_sel, effort)) {
+                                HWND list = GetDlgItem(dialog, IDC_MODEL_LIST);
+                                wchar_t label[320];
+                                format_model_list_label(
+                                    &provider->models[model_sel],
+                                    label, _countof(label));
+                                SendMessageW(list, LB_DELETESTRING,
+                                             (WPARAM)model_sel, 0);
+                                SendMessageW(list, LB_INSERTSTRING,
+                                             (WPARAM)model_sel, (LPARAM)label);
+                                SendMessageW(list, LB_SETCURSEL,
+                                             (WPARAM)model_sel, 0);
+                            }
+                        }
                     }
                     return TRUE;
                 case IDC_MODEL_ADD:

@@ -10,14 +10,20 @@ typedef struct LlmEndpoint {
     const wchar_t *endpoint;
     const wchar_t *model;
     const wchar_t *api_key;
+    const wchar_t *reasoning_effort;
 } LlmEndpoint;
+
+typedef struct ModelConfig {
+    wchar_t *id;
+    wchar_t *reasoning_effort;
+} ModelConfig;
 
 typedef struct ProviderConfig {
     wchar_t *id;
     wchar_t *name;
     wchar_t *endpoint;
     wchar_t *api_key;
-    wchar_t **models;
+    ModelConfig *models;
     size_t model_count;
 } ProviderConfig;
 
@@ -48,6 +54,9 @@ ProviderConfig *config_add_provider(AppConfig *config, const wchar_t *name,
 bool config_remove_provider(AppConfig *config, size_t index);
 bool provider_add_model(ProviderConfig *provider, const wchar_t *model);
 bool provider_remove_model(ProviderConfig *provider, size_t index);
+bool provider_set_model_reasoning_effort(ProviderConfig *provider,
+                                         size_t index,
+                                         const wchar_t *reasoning_effort);
 bool provider_has_model(const ProviderConfig *provider, const wchar_t *model);
 bool provider_is_complete(const ProviderConfig *provider);
 const wchar_t *provider_display_name(const ProviderConfig *provider);
