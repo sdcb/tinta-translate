@@ -1540,6 +1540,7 @@ void tinta_app_commit_prepared_source(TintaApp *app,
     app->layout_dirty = true;
     app->focus_mermaid_on_next_layout = prepared->focus_mermaid;
     if (new_document) {
+        app->content_height = 0;
         app->scroll_y = 0;
         app->scroll_x = 0;
         app->scroll_anchor_pending = false;

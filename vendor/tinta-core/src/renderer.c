@@ -4223,6 +4223,7 @@ static bool layout_incremental_chunk(TintaApp *app, DWORD time_budget_ms,
     uint64_t start = performance_time_us();
     bool laid_out_block = false;
     if (!root || width <= 0) {
+        if (!root) app->content_height = 0;
         app->layout_complete = true;
         app->layout_dirty = false;
         return true;
@@ -4239,9 +4240,14 @@ static bool layout_incremental_chunk(TintaApp *app, DWORD time_budget_ms,
     }
     app->layout_time_us += (size_t)(performance_time_us() - start);
     app->layout_complete = app->layout_next_block >= root->child_count;
-    app->content_height = app->layout_cursor_y +
-                          scale(app, app->page_margin_bottom);
     if (!laid_out_block && !root->child_count) app->layout_complete = true;
+    {
+        float measured_height = app->layout_cursor_y +
+                                scale(app, app->page_margin_bottom);
+        app->content_height = app->layout_complete
+                                  ? measured_height
+                                  : maxf(app->content_height, measured_height);
+    }
     if (app->layout_complete) validate_document_positions(app);
     restore_scroll_anchor(app, app->layout_complete);
     return true;
@@ -4253,7 +4259,6 @@ bool tinta_layout_document_viewport_first(TintaApp *app) {
     capture_scroll_anchor(app);
     tinta_layout_clear(app);
     app->content_width = width;
-    app->content_height = 0;
     app->layout_time_us = 0;
     app->layout_next_block = 0;
     app->layout_cursor_y = scale(app, app->page_margin_top);
