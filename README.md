@@ -81,10 +81,12 @@ The standalone executable is:
 
     build-mingw\tinta_translate.exe
 
-GitHub Actions produces MSVC Release packages named `msvc-x64`, `msvc-x86`,
-and `msvc-arm64`, plus size-optimized MinGW packages named `mingw-x64` and
-`mingw-x86`. MSVC builds use the dynamic MSVC runtime (`/MD`), so a current
-Microsoft Visual C++ Redistributable must be installed on the target system.
+GitHub Actions uploads standalone MSVC Release executables named
+`tinta-translate-msvc-x64.exe`, `tinta-translate-msvc-x86.exe`, and
+`tinta-translate-msvc-arm64.exe`, plus size-optimized MinGW executables named
+`tinta-translate-mingw-x64.exe` and `tinta-translate-mingw-x86.exe`. MSVC
+builds use the dynamic MSVC runtime (`/MD`), so a current Microsoft Visual C++
+Redistributable must be installed on the target system.
 
 ## Configuration and storage
 

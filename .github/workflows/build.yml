@@ -57,14 +57,16 @@ jobs:
         if: matrix.architecture.run_tests
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Package
-        run: cmake --install build --config Release --prefix package
+      - name: Stage executable
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/tinta_translate.exe dist/tinta-translate-${{ matrix.architecture.name }}.exe
 
-      - name: Upload package
+      - name: Upload executable
         uses: actions/upload-artifact@v7
         with:
-          name: tinta-translate-${{ matrix.architecture.name }}
-          path: package
+          path: dist/tinta-translate-${{ matrix.architecture.name }}.exe
+          archive: false
           if-no-files-found: error
 
   mingw:
@@ -129,25 +131,24 @@ jobs:
           $env:Path = "$mingw/bin;$env:Path"
           ctest --test-dir build --output-on-failure
 
-      - name: Package
+      - name: Check executable dependencies
         run: |
           $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
           $env:Path = "$mingw/bin;$env:Path"
-          cmake --install build --prefix package
-
-      - name: Check package dependencies
-        run: |
-          $mingw = (Join-Path $env:RUNNER_TEMP "mingw/${{ matrix.architecture.mingw_dir }}").Replace('\', '/')
-          $env:Path = "$mingw/bin;$env:Path"
-          $imports = & "$mingw/bin/objdump.exe" -p package/tinta_translate.exe
+          $imports = & "$mingw/bin/objdump.exe" -p build/tinta_translate.exe
           $imports | Where-Object { $_ -like '*DLL Name:*' }
           if ($imports -match 'libwinpthread-1.dll') {
             throw "Unexpected libwinpthread-1.dll dependency."
           }
 
-      - name: Upload package
+      - name: Stage executable
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/tinta_translate.exe dist/tinta-translate-${{ matrix.architecture.name }}.exe
+
+      - name: Upload executable
         uses: actions/upload-artifact@v7
         with:
-          name: tinta-translate-${{ matrix.architecture.name }}
-          path: package
+          path: dist/tinta-translate-${{ matrix.architecture.name }}.exe
+          archive: false
           if-no-files-found: error
