@@ -80,6 +80,7 @@ struct App {
     TranslationMode current_mode;
     bool reasoning_started;
     bool content_started;
+    bool settings_open;
     double live_ttft_ms;
     double live_content_ms;
     size_t *visible_indices;
@@ -323,7 +324,7 @@ static void refresh_model_combo(App *app) {
                      (LPARAM)L"(No model configured)");
         SendMessageW(app->model_combo, CB_SETCURSEL, 0, 0);
         EnableWindow(app->model_combo, FALSE);
-        set_status_model(app, L"");
+        if (!app->current_model) set_status_model(app, L"");
         return;
     }
     app->model_options = (ModelOption *)calloc(total, sizeof(*app->model_options));
@@ -355,7 +356,9 @@ static void refresh_model_combo(App *app) {
     }
     SendMessageW(app->model_combo, CB_SETCURSEL, (WPARAM)selected_index, 0);
     EnableWindow(app->model_combo, !llm_is_running(&app->llm));
-    set_status_model(app, has_active ? active.model : L"");
+    if (!app->current_model) {
+        set_status_model(app, has_active ? active.model : L"");
+    }
 }
 
 static size_t visible_count(const App *app) {
@@ -641,7 +644,6 @@ static void layout_controls(App *app) {
 
 static void set_running_ui(App *app, bool running) {
     SetWindowTextW(app->translate_button, running ? L"&Stop" : L"&Send");
-    EnableWindow(app->settings_button, !running);
     EnableWindow(app->model_combo, !running && app->model_option_count > 0);
     EnableWindow(app->history_list, !running);
     EnableWindow(app->delete_button, !running);
@@ -652,10 +654,12 @@ static void set_running_ui(App *app, bool running) {
 }
 
 static void show_settings(App *app) {
-    if (llm_is_running(&app->llm)) return;
+    if (app->settings_open) return;
+    app->settings_open = true;
     if (settings_show_dialog(app->window, &app->config)) {
         refresh_model_combo(app);
     }
+    app->settings_open = false;
 }
 
 static bool begin_markdown_stream(App *app) {
@@ -1209,9 +1213,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 if (done->cancelled) {
                     set_status(app, L"Translation stopped.");
                 } else {
+                    HWND owner = GetLastActivePopup(app->window);
                     set_status(app, done->error ? done->error :
                                L"Translation failed.");
-                    MessageBoxW(app->window,
+                    MessageBoxW(owner ? owner : app->window,
                         done->error ? done->error : L"Translation failed.",
                         L"Tinta Translate", MB_OK | MB_ICONERROR);
                 }
