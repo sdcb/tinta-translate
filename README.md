@@ -64,6 +64,23 @@ The standalone executable is:
 
     build\tinta_translate.exe
 
+Or configure and build with MinGW-w64 + Ninja (using a UCRT `win32`-thread
+toolchain, with MinGW `bin` and `ninja.exe` on PATH):
+
+    cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_C_COMPILER=gcc -DCMAKE_RC_COMPILER=windres
+    cmake --build build-mingw --parallel
+    ctest --test-dir build-mingw --output-on-failure
+
+To match the size-optimized LTO MinGW build produced by GitHub Actions:
+
+    cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_C_COMPILER=gcc -DCMAKE_RC_COMPILER=windres -DCMAKE_AR=gcc-ar -DCMAKE_RANLIB=gcc-ranlib -DCMAKE_NM=gcc-nm -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG -ffunction-sections -fdata-sections -flto=auto" -DCMAKE_EXE_LINKER_FLAGS_MINSIZEREL="-flto=auto -Wl,--gc-sections -Wl,--strip-all"
+    cmake --build build-mingw --parallel
+    ctest --test-dir build-mingw --output-on-failure
+
+The standalone executable is:
+
+    build-mingw\tinta_translate.exe
+
 GitHub Actions produces MSVC Release packages named `msvc-x64`, `msvc-x86`,
 and `msvc-arm64`, plus size-optimized MinGW packages named `mingw-x64` and
 `mingw-x86`. MSVC builds use the dynamic MSVC runtime (`/MD`), so a current

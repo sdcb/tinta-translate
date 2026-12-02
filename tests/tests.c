@@ -72,7 +72,11 @@ int wmain(void) {
         CHECK(wcscmp(display, L"5 min") == 0);
         history_format_display_time(L"2026-09-09 11:30:00Z", &now, display,
                                     _countof(display));
-        CHECK(wcslen(display) == 19 && wcschr(display, L'Z') == NULL);
+        CHECK(wcslen(display) == 14 && wcschr(display, L'Z') == NULL);
+        history_format_display_time(L"2025-09-09 11:30:00Z", &now, display,
+                                    _countof(display));
+        CHECK(wcslen(display) == 19 && wcsncmp(display, L"2025-", 5) == 0 &&
+              wcschr(display, L'Z') == NULL);
         CHECK(history_created_to_local(L"2026-09-09 12:00:00Z", &local));
         CHECK(history_matches_local_date(L"2026-09-09 12:00:00Z", &local));
         local.wDay = (WORD)(local.wDay == 1 ? 2 : local.wDay - 1);
@@ -171,7 +175,7 @@ int wmain(void) {
         wchar_t direction[16];
         history_format_direction(&history.entries[0], direction,
                                  _countof(direction));
-        CHECK(wcscmp(direction, L"ZH(W)→EN") == 0);
+        CHECK(wcscmp(direction, L"ZH→EN") == 0);
     }
     CHECK(_wfopen_s(&file, history.path, L"ab") == 0);
     CHECK(fwrite("{\"broken\"", 1, 9, file) == 9);

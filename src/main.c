@@ -920,13 +920,13 @@ static bool create_controls(App *app) {
     SendMessageW(app->search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search...");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"All");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH→EN");
-    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH(W)→EN");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"ZH→EN · Word");
     SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN→ZH");
-    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN(W)→ZH");
+    SendMessageW(app->direction_combo, CB_ADDSTRING, 0, (LPARAM)L"EN→ZH · Word");
     SendMessageW(app->direction_combo, CB_SETCURSEL, 0, 0);
     SendMessageW(app->direction_combo, CB_SETMINVISIBLE, 5, 0);
     SendMessageW(app->direction_combo, CB_SETDROPPEDWIDTH,
-                 (WPARAM)scale_value(app, 100), 0);
+                 (WPARAM)scale_value(app, 116), 0);
     SendMessageW(app->date_enable, BM_SETCHECK, BST_UNCHECKED, 0);
     EnableWindow(app->date_picker, FALSE);
     if (app->input_font) {
@@ -940,10 +940,10 @@ static bool create_controls(App *app) {
         memset(&column, 0, sizeof(column));
         column.mask = LVCF_TEXT | LVCF_WIDTH;
         column.pszText = L"Time";
-        column.cx = scale_value(app, 126);
+        column.cx = scale_value(app, 96);
         ListView_InsertColumn(app->history_list, 0, &column);
-        column.pszText = L"Direction";
-        column.cx = scale_value(app, 86);
+        column.pszText = L"Lang";
+        column.cx = scale_value(app, 54);
         ListView_InsertColumn(app->history_list, 1, &column);
         column.pszText = L"Source";
         column.cx = scale_value(app, 260);

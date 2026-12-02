@@ -525,6 +525,8 @@ void history_format_display_time(const wchar_t *created_utc,
                                  wchar_t *buffer, size_t count) {
     SYSTEMTIME created_utc_time;
     SYSTEMTIME local;
+    SYSTEMTIME now_local = {0};
+    bool has_now_local = false;
     ULARGE_INTEGER created_value;
     ULARGE_INTEGER now_value;
     if (!buffer || count == 0) return;
@@ -534,6 +536,10 @@ void history_format_display_time(const wchar_t *created_utc,
         if (created_utc)
             wcsncpy_s(buffer, count, created_utc, _TRUNCATE);
         return;
+    }
+    if (now_utc) {
+        has_now_local =
+            SystemTimeToTzSpecificLocalTime(NULL, now_utc, &now_local) != 0;
     }
     if (now_utc && systemtime_filetime(&created_utc_time, &created_value) &&
         systemtime_filetime(now_utc, &now_value) &&
@@ -548,6 +554,12 @@ void history_format_display_time(const wchar_t *created_utc,
                              (unsigned long long)minutes);
             return;
         }
+    }
+    if (has_now_local && local.wYear == now_local.wYear) {
+        _snwprintf_s(buffer, count, _TRUNCATE, L"%02u-%02u %02u:%02u:%02u",
+                     local.wMonth, local.wDay,
+                     local.wHour, local.wMinute, local.wSecond);
+        return;
     }
     _snwprintf_s(buffer, count, _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u",
                  local.wYear, local.wMonth, local.wDay,
@@ -582,12 +594,16 @@ void history_format_direction(const HistoryIndexEntry *entry,
     if (!buffer || count == 0) return;
     buffer[0] = L'\0';
     if (!entry) return;
-    if (entry->has_mode && entry->mode == TRANSLATION_ZH_TERM) {
-        wcsncpy_s(buffer, count, L"ZH(W)→EN", _TRUNCATE);
+    if (entry->has_mode &&
+        (entry->mode == TRANSLATION_ZH_TEXT ||
+         entry->mode == TRANSLATION_ZH_TERM)) {
+        wcsncpy_s(buffer, count, L"ZH→EN", _TRUNCATE);
         return;
     }
-    if (entry->has_mode && entry->mode == TRANSLATION_EN_TERM) {
-        wcsncpy_s(buffer, count, L"EN(W)→ZH", _TRUNCATE);
+    if (entry->has_mode &&
+        (entry->mode == TRANSLATION_EN_TEXT ||
+         entry->mode == TRANSLATION_EN_TERM)) {
+        wcsncpy_s(buffer, count, L"EN→ZH", _TRUNCATE);
         return;
     }
     wcsncpy_s(buffer, count, entry->direction, _TRUNCATE);
